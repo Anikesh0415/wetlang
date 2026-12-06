@@ -16,6 +16,15 @@ from compiler.ast_nodes import (
     OrganoidDeclNode,
     ConnectDeclNode,
     PortDeclNode,
+    HardwareDeclNode,
+    PumpDeclNode,
+    ValveDeclNode,
+    MotorDeclNode,
+    SensorDeclNode,
+    ActuatorDeclNode,
+    RegionDeclNode,
+    RouteDeclNode,
+    SafetyBlockNode,
     GridDeclNode,
     ChannelDeclNode,
     FnDeclNode,
@@ -23,14 +32,18 @@ from compiler.ast_nodes import (
     StreamItemNode,
     BlockNode,
     LetStmtNode,
+    ConstDeclNode,
     AssignStmtNode,
     StimStmtNode,
     SetBlankingStmtNode,
+    ValveStmtNode,
     ModulateStmtNode,
     SyncTickStmtNode,
     IfStmtNode,
     WhileStmtNode,
     ForStmtNode,
+    BreakStmtNode,
+    ContinueStmtNode,
     ReturnStmtNode,
     ExprStmtNode,
     BinaryOpNode,
@@ -40,6 +53,10 @@ from compiler.ast_nodes import (
     IdentifierNode,
     CallNode,
     IndexNode,
+    MemberAccessNode,
+    RegionSliceNode,
+    ArrayLiteralNode,
+    ArrayRepeatNode,
     RangeNode,
     DomainCallNode,
 )
@@ -152,6 +169,10 @@ class BytecodeEmitter(ASTVisitor):
         self.used_electrodes: Set[int] = set()
         self.local_types: Dict[str, str] = {}
         self.function_entry_points: Dict[str, int] = {}
+        self.loop_stack: List[Dict[str, List[int]]] = []
+        self.hardware_handles: Dict[str, Tuple[str, int]] = {}
+        self.hardware_counters: Dict[str, int] = {}
+        self.max_charge_nc: float = 0.5
 
     def _emit_duration_ms(self, node: ASTNode) -> None:
         """Emits a duration/window argument scaled to milliseconds for the VM internal clock."""
@@ -265,6 +286,49 @@ class BytecodeEmitter(ASTVisitor):
     def visit_PortDeclNode(self, node: PortDeclNode) -> None:
         pass
 
+    def visit_HardwareDeclNode(self, node: HardwareDeclNode) -> None:
+        port_id: Optional[int] = None
+        if node.target is not None:
+            port_id = self._extract_int_constant(node.target)
+        if port_id is None and "port" in node.properties:
+            port_id = self._extract_int_constant(node.properties["port"])
+        if port_id is None:
+            port_id = self.hardware_counters.get(node.kind, 0)
+            self.hardware_counters[node.kind] = port_id + 1
+        self.hardware_handles[node.name] = (node.kind, port_id)
+
+    def visit_PumpDeclNode(self, node: PumpDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ValveDeclNode(self, node: ValveDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_MotorDeclNode(self, node: MotorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_SensorDeclNode(self, node: SensorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ActuatorDeclNode(self, node: ActuatorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_RegionDeclNode(self, node: RegionDeclNode) -> None:
+        pass
+
+    def visit_RouteDeclNode(self, node: RouteDeclNode) -> None:
+        pass
+
+    def visit_SafetyBlockNode(self, node: SafetyBlockNode) -> None:
+        if "max_charge_per_phase" in node.properties:
+            mc_c = self._extract_float_si_value(node.properties["max_charge_per_phase"])
+            if mc_c is not None and 0.0 < mc_c <= 0.5e-9 + 1e-18:
+                self.max_charge_nc = min(self.max_charge_nc, float(mc_c * 1e9))
+
+    def _resolve_hardware_id(self, node: ASTNode) -> int:
+        if isinstance(node, IdentifierNode) and node.name in self.hardware_handles:
+            return self.hardware_handles[node.name][1]
+        return self._eval_const_int(node)
+
     def visit_GridDeclNode(self, node: GridDeclNode) -> None:
         rows = 8
         cols = 8
@@ -344,11 +408,46 @@ class BytecodeEmitter(ASTVisitor):
                 if i_val is not None:
                     self.const_int_values[node.name] = i_val
         else:
-            # Default zero initialization
-            self.emit(Opcode.PUSH_INT, 0, node=node)
+            # Default zero initialization (float/physical types push 0.0)
+            tname = getattr(node, "type_name", None) or ""
+            if tname in (
+                "float", "Voltage", "Current", "Time", "Frequency", "Length",
+                "Charge", "Resistance", "Conductance", "Area", "Volume",
+                "FlowRate", "Pressure", "Temperature", "Concentration",
+            ):
+                self.emit(Opcode.PUSH_FLOAT, 0.0, node=node)
+            else:
+                self.emit(Opcode.PUSH_INT, 0, node=node)
             self.emit(Opcode.STORE_LOCAL, slot, node=node)
 
+    def visit_ConstDeclNode(self, node: ConstDeclNode) -> None:
+        self.visit_LetStmtNode(node)
+
     def visit_AssignStmtNode(self, node: AssignStmtNode) -> None:
+        if isinstance(node.target, MemberAccessNode):
+            if isinstance(node.target.obj, IdentifierNode) and node.target.obj.name in self.hardware_handles:
+                kind, port_id = self.hardware_handles[node.target.obj.name]
+                if kind == "pump" and node.target.member == "rate":
+                    rate_val = 0.0
+                    if isinstance(node.value, PhysicalLiteralNode):
+                        rate_val = float(node.value.magnitude)
+                        if node.value.unit_suffix == "mL/min":
+                            rate_val *= 1000.0
+                    elif isinstance(node.value, LiteralNode):
+                        rate_val = float(node.value.value)
+                    else:
+                        f_val = self._extract_float_si_value(node.value)
+                        if f_val is not None:
+                            rate_val = float(f_val) * 1e9 * 60.0
+                    self.capabilities |= Capability.CAP_MICROFLUIDICS
+                    self.emit(Opcode.PUMP_SET_RATE, port_id, rate_val, node=node)
+                    return
+            self.visit(node.target.obj)
+            self.emit(Opcode.POP, node=node)
+            self.visit(node.value)
+            self.emit(Opcode.POP, node=node)
+            return
+
         self.visit(node.value)
         if isinstance(node.target, IdentifierNode):
             slot = self.get_or_create_local(node.target.name)
@@ -544,14 +643,62 @@ class BytecodeEmitter(ASTVisitor):
             then_end = self.current_offset()
             self.patch_jump(false_jump, then_end)
 
+    def visit_ValveStmtNode(self, node: ValveStmtNode) -> None:
+        valve_id = self._resolve_hardware_id(node.valve_id)
+        if node.action == "open":
+            state = 1
+        elif node.action == "close":
+            state = 0
+        else:
+            if node.state is not None:
+                if isinstance(node.state, LiteralNode) and node.state.type_name == "bool":
+                    state = 1 if node.state.value else 0
+                else:
+                    state = 1 if self._eval_const_int(node.state) else 0
+            else:
+                state = 0
+        self.capabilities |= Capability.CAP_MICROFLUIDICS
+        self.emit(Opcode.VALVE_SET, valve_id, state, node=node)
+
     def visit_WhileStmtNode(self, node: WhileStmtNode) -> None:
+        wd_slot: Optional[int] = None
+        wd_exit_jump: Optional[int] = None
+        max_iter_node = getattr(node, "max_iter", None)
+        if max_iter_node is not None:
+            wd_slot = self.get_or_create_local(f"__watchdog_{id(node)}")
+            self.emit(Opcode.PUSH_INT, 0, node=node)
+            self.emit(Opcode.STORE_LOCAL, wd_slot, node=node)
+
         loop_start = self.current_offset()
         self.visit(node.condition)
         exit_jump = self.emit_jump(Opcode.JMP_IF_FALSE)
-        self.visit(node.body)
+
+        if wd_slot is not None and max_iter_node is not None:
+            self.emit(Opcode.LOAD_LOCAL, wd_slot, node=node)
+            self.visit(max_iter_node)
+            self.emit(Opcode.CMP_LT, node=node)
+            wd_exit_jump = self.emit_jump(Opcode.JMP_IF_FALSE)
+            self.emit(Opcode.LOAD_LOCAL, wd_slot, node=node)
+            self.emit(Opcode.PUSH_INT, 1, node=node)
+            self.emit(Opcode.ADD_I, node=node)
+            self.emit(Opcode.STORE_LOCAL, wd_slot, node=node)
+
+        loop_ctx: Dict[str, List[int]] = {"break_jumps": [], "continue_jumps": []}
+        self.loop_stack.append(loop_ctx)
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_stack.pop()
+
         self.emit_jump(Opcode.JMP, loop_start - (self.current_offset()))
         loop_end = self.current_offset()
         self.patch_jump(exit_jump, loop_end)
+        if wd_exit_jump is not None:
+            self.patch_jump(wd_exit_jump, loop_end)
+        for j_off in loop_ctx["break_jumps"]:
+            self.patch_jump(j_off, loop_end)
+        for j_off in loop_ctx["continue_jumps"]:
+            self.patch_jump(j_off, loop_start)
 
     def visit_ForStmtNode(self, node: ForStmtNode) -> None:
         slot = self.get_or_create_local(node.var_name)
@@ -559,15 +706,41 @@ class BytecodeEmitter(ASTVisitor):
         self.visit(node.range_start)
         self.emit(Opcode.STORE_LOCAL, slot, node=node)
 
+        wd_slot: Optional[int] = None
+        wd_exit_jump: Optional[int] = None
+        max_iter_node = getattr(node, "max_iter", None)
+        if max_iter_node is not None:
+            wd_slot = self.get_or_create_local(f"__watchdog_{id(node)}")
+            self.emit(Opcode.PUSH_INT, 0, node=node)
+            self.emit(Opcode.STORE_LOCAL, wd_slot, node=node)
+
         loop_start = self.current_offset()
         self.emit(Opcode.LOAD_LOCAL, slot)
         self.visit(node.range_end)
         self.emit(Opcode.CMP_LT)
         exit_jump = self.emit_jump(Opcode.JMP_IF_FALSE)
 
-        self.visit(node.body)
+        if wd_slot is not None and max_iter_node is not None:
+            self.emit(Opcode.LOAD_LOCAL, wd_slot, node=node)
+            self.visit(max_iter_node)
+            self.emit(Opcode.CMP_LT, node=node)
+            wd_exit_jump = self.emit_jump(Opcode.JMP_IF_FALSE)
 
-        # Step: slot = slot + 1
+        loop_ctx: Dict[str, List[int]] = {"break_jumps": [], "continue_jumps": []}
+        self.loop_stack.append(loop_ctx)
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_stack.pop()
+
+        # Step: increment watchdog (if present) and loop var slot = slot + 1
+        step_offset = self.current_offset()
+        if wd_slot is not None:
+            self.emit(Opcode.LOAD_LOCAL, wd_slot, node=node)
+            self.emit(Opcode.PUSH_INT, 1, node=node)
+            self.emit(Opcode.ADD_I, node=node)
+            self.emit(Opcode.STORE_LOCAL, wd_slot, node=node)
+
         self.emit(Opcode.LOAD_LOCAL, slot)
         self.emit(Opcode.PUSH_INT, 1)
         self.emit(Opcode.ADD_I)
@@ -576,6 +749,20 @@ class BytecodeEmitter(ASTVisitor):
         self.emit_jump(Opcode.JMP, loop_start - (self.current_offset()))
         loop_end = self.current_offset()
         self.patch_jump(exit_jump, loop_end)
+        if wd_exit_jump is not None:
+            self.patch_jump(wd_exit_jump, loop_end)
+        for j_off in loop_ctx["break_jumps"]:
+            self.patch_jump(j_off, loop_end)
+        for j_off in loop_ctx["continue_jumps"]:
+            self.patch_jump(j_off, step_offset)
+
+    def visit_BreakStmtNode(self, node: BreakStmtNode) -> None:
+        if self.loop_stack:
+            self.loop_stack[-1]["break_jumps"].append(self.emit_jump(Opcode.JMP))
+
+    def visit_ContinueStmtNode(self, node: ContinueStmtNode) -> None:
+        if self.loop_stack:
+            self.loop_stack[-1]["continue_jumps"].append(self.emit_jump(Opcode.JMP))
 
     def visit_ReturnStmtNode(self, node: ReturnStmtNode) -> None:
         if node.value is not None:
@@ -707,6 +894,26 @@ class BytecodeEmitter(ASTVisitor):
             elif len(node.indices) == 1:
                 self.visit(node.indices[0])
 
+    def visit_MemberAccessNode(self, node: MemberAccessNode) -> None:
+        if isinstance(node.obj, IdentifierNode) and node.obj.name in self.hardware_handles:
+            self.emit(Opcode.PUSH_INT, self.hardware_handles[node.obj.name][1], node=node)
+        else:
+            self.visit(node.obj)
+
+    def visit_RegionSliceNode(self, node: RegionSliceNode) -> None:
+        self.emit(Opcode.PUSH_INT, 0, node=node)
+
+    def visit_ArrayLiteralNode(self, node: ArrayLiteralNode) -> None:
+        for elem in node.elements:
+            self.visit(elem)
+            self.emit(Opcode.POP, node=elem)
+        self.emit(Opcode.PUSH_INT, len(node.elements), node=node)
+
+    def visit_ArrayRepeatNode(self, node: ArrayRepeatNode) -> None:
+        self.visit(node.value)
+        self.emit(Opcode.POP, node=node)
+        self.emit(Opcode.PUSH_INT, 0, node=node)
+
     def visit_DomainCallNode(self, node: DomainCallNode) -> None:
         if node.func_name == "read_spikes":
             if not self._is_const_channel(node.args[0]):
@@ -747,7 +954,7 @@ class BytecodeEmitter(ASTVisitor):
             self._emit_duration_ms(node.args[0])  # window_ms
             self.emit(Opcode.GET_POP_RATE, node=node)
         elif node.func_name == "pump_set_rate":
-            pump_id = self._eval_const_int(node.args[0])
+            pump_id = self._resolve_hardware_id(node.args[0])
             rate_val = 0.0
             if isinstance(node.args[1], PhysicalLiteralNode):
                 rate_val = float(node.args[1].magnitude)
@@ -758,7 +965,7 @@ class BytecodeEmitter(ASTVisitor):
             self.capabilities |= Capability.CAP_MICROFLUIDICS
             self.emit(Opcode.PUMP_SET_RATE, pump_id, rate_val, node=node)
         elif node.func_name == "pump_dispense":
-            pump_id = self._eval_const_int(node.args[0])
+            pump_id = self._resolve_hardware_id(node.args[0])
             vol_val = 0.0
             if isinstance(node.args[1], PhysicalLiteralNode):
                 vol_val = float(node.args[1].magnitude)
@@ -769,7 +976,7 @@ class BytecodeEmitter(ASTVisitor):
             self.capabilities |= Capability.CAP_MICROFLUIDICS
             self.emit(Opcode.PUMP_DISPENSE, pump_id, vol_val, node=node)
         elif node.func_name in ("valve_set", "valve_open", "valve_close"):
-            valve_id = self._eval_const_int(node.args[0])
+            valve_id = self._resolve_hardware_id(node.args[0])
             if node.func_name == "valve_open":
                 state = 1
             elif node.func_name == "valve_close":
@@ -779,7 +986,7 @@ class BytecodeEmitter(ASTVisitor):
             self.capabilities |= Capability.CAP_MICROFLUIDICS
             self.emit(Opcode.VALVE_SET, valve_id, state, node=node)
         elif node.func_name == "motor_step":
-            motor_id = self._eval_const_int(node.args[0])
+            motor_id = self._resolve_hardware_id(node.args[0])
             steps = self._eval_const_int(node.args[1])
             speed = 60.0
             if len(node.args) > 2:
@@ -790,7 +997,7 @@ class BytecodeEmitter(ASTVisitor):
             self.capabilities |= Capability.CAP_MOTOR_ACTUATION
             self.emit(Opcode.MOTOR_STEP, motor_id, steps, speed, node=node)
         elif node.func_name == "read_pressure":
-            port_id = self._eval_const_int(node.args[0]) if node.args else 0
+            port_id = self._resolve_hardware_id(node.args[0]) if node.args else 0
             self.emit(Opcode.READ_PRESSURE, port_id, node=node)
         elif node.func_name == "read_temperature":
             self.emit(Opcode.READ_TEMPERATURE, node=node)
@@ -824,6 +1031,8 @@ class BytecodeEmitter(ASTVisitor):
     def _extract_int_constant(self, node: ASTNode) -> Optional[int]:
         if isinstance(node, LiteralNode) and node.type_name == "int":
             return int(node.value)
+        if isinstance(node, LiteralNode) and node.type_name == "bool":
+            return 1 if node.value else 0
         if isinstance(node, UnaryOpNode):
             inner = self._extract_int_constant(node.operand)
             if inner is None:
@@ -949,7 +1158,7 @@ class BytecodeEmitter(ASTVisitor):
             0, # CRC32 placeholder
             num_sections,
             self.channel_count, # dynamic channel count from grid declaration (e.g. rows * cols)
-            0.5, # max charge limit 0.5 nC
+            self.max_charge_nc, # static max charge limit in nC (default 0.5 nC, tightened by safety {})
             sequence_counter # Monotonic anti-rollback security sequence counter
         )
 
@@ -984,7 +1193,7 @@ class BytecodeEmitter(ASTVisitor):
 
     def _serialize_manifest(self) -> bytes:
         # Manifest format: capabilities (I), verified_loop_yield (B), max_voltage_seen (f), max_charge (f)
-        return struct.pack("<IBff", int(self.capabilities), 1, self.max_voltage_seen, 0.5)
+        return struct.pack("<IBff", int(self.capabilities), 1, self.max_voltage_seen, self.max_charge_nc)
 
     def _serialize_line_map(self) -> bytes:
         data = bytearray()
@@ -1011,9 +1220,9 @@ def compile_source(source_text: str, filename: str = "<stdin>", target: str = "s
 
     lexer = Lexer(source_text)
     tokens = lexer.tokenize()
-    parser = Parser(tokens, source_text=source_text)
+    parser = Parser(tokens, source_text=source_text, filename=filename)
     ast = parser.parse()
-    analyzer = SemanticAnalyzer(ast)
+    analyzer = SemanticAnalyzer(ast, filename=filename)
     analyzer.analyze()
 
     target_norm = target.value if isinstance(target, Target) else str(target).lower()
@@ -1337,6 +1546,8 @@ class NeuromorphicEmitterBase:
             elif isinstance(decl, PortDeclNode):
                 if decl.mode and decl.mode.lower() in ("pump", "valve", "motor", "sensor", "actuator"):
                     self._warn_unsupported(f"port_{decl.mode}", "Fluidic/mechanical port lowered to safe no-op.")
+            elif isinstance(decl, SafetyBlockNode):
+                pass
             else:
                 self.top_statements.append(decl)
 
@@ -1706,6 +1917,26 @@ class Loihi2Emitter(NeuromorphicEmitterBase):
             val = f" {self._emit_expr(stmt.value, org_var)}" if stmt.value else ""
             return [f"{sp}return{val}"]
 
+        if isinstance(stmt, BreakStmtNode):
+            return [f"{sp}break"]
+
+        if isinstance(stmt, ContinueStmtNode):
+            return [f"{sp}continue"]
+
+        if isinstance(stmt, ValveStmtNode):
+            self._warn_unsupported(stmt.op_kind, "Lowered to safe no-op.")
+            return [
+                f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for {stmt.op_kind}",
+                f"{sp}pass"
+            ]
+
+        if isinstance(stmt, SetBlankingStmtNode):
+            self._warn_unsupported("set_blanking", "Lowered to safe no-op.")
+            return [
+                f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for set_blanking",
+                f"{sp}pass"
+            ]
+
         if isinstance(stmt, ExprStmtNode):
             if isinstance(stmt.expr, DomainCallNode) and self._is_wetware_call(stmt.expr.func_name):
                 self._warn_unsupported(stmt.expr.func_name, "Lowered to safe no-op.")
@@ -2035,6 +2266,26 @@ class SpiNNakerEmitter(NeuromorphicEmitterBase):
             val = f" {self._emit_expr(stmt.value, org_var)}" if stmt.value else ""
             return [f"{sp}return{val}"]
 
+        if isinstance(stmt, BreakStmtNode):
+            return [f"{sp}break"]
+
+        if isinstance(stmt, ContinueStmtNode):
+            return [f"{sp}continue"]
+
+        if isinstance(stmt, ValveStmtNode):
+            self._warn_unsupported(stmt.op_kind, "Lowered to safe no-op.")
+            return [
+                f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for {stmt.op_kind}",
+                f"{sp}pass"
+            ]
+
+        if isinstance(stmt, SetBlankingStmtNode):
+            self._warn_unsupported("set_blanking", "Lowered to safe no-op.")
+            return [
+                f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for set_blanking",
+                f"{sp}pass"
+            ]
+
         if isinstance(stmt, ExprStmtNode):
             if isinstance(stmt.expr, DomainCallNode) and self._is_wetware_call(stmt.expr.func_name):
                 self._warn_unsupported(stmt.expr.func_name, "Lowered to safe no-op.")
@@ -2079,7 +2330,7 @@ def compile_to_loihi2(source_text: str, filename: str = "<stdin>", bypass_safety
 
     lexer = Lexer(source_text)
     tokens = lexer.tokenize()
-    parser = Parser(tokens, source_text=source_text)
+    parser = Parser(tokens, source_text=source_text, filename=filename)
     ast = parser.parse()
     _run_neuromorphic_semantic_check(ast, filename=filename, bypass_safety=bypass_safety)
     return emit_loihi2(ast)
@@ -2092,7 +2343,7 @@ def compile_to_spinnaker(source_text: str, filename: str = "<stdin>", bypass_saf
 
     lexer = Lexer(source_text)
     tokens = lexer.tokenize()
-    parser = Parser(tokens, source_text=source_text)
+    parser = Parser(tokens, source_text=source_text, filename=filename)
     ast = parser.parse()
     _run_neuromorphic_semantic_check(ast, filename=filename, bypass_safety=bypass_safety)
     return emit_spinnaker(ast)
@@ -2164,6 +2415,13 @@ class CLSDKEmitter(NeuromorphicEmitterBase):
             ]
         if isinstance(stmt, SyncTickStmtNode):
             return [f"{sp}# sync_tick lowered to step"]
+        if isinstance(stmt, BreakStmtNode):
+            return [f"{sp}break"]
+        if isinstance(stmt, ContinueStmtNode):
+            return [f"{sp}continue"]
+        if isinstance(stmt, ValveStmtNode):
+            self._warn_unsupported(stmt.op_kind, "Lowered to safe no-op on Cortical Labs CL SDK target.")
+            return [f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for {stmt.op_kind}"]
         if isinstance(stmt, ExprStmtNode):
             if isinstance(stmt.expr, DomainCallNode) and self._is_wetware_call(stmt.expr.func_name):
                 self._warn_unsupported(stmt.expr.func_name, "Lowered to safe no-op on Cortical Labs CL SDK target.")
@@ -2280,6 +2538,13 @@ class NeuroplatformEmitter(NeuromorphicEmitterBase):
         if isinstance(stmt, SyncTickStmtNode):
             cnt = self._emit_expr(stmt.count, "") if stmt.count else "1"
             return [f"{sp}sim.run_ticks(int({cnt}))"]
+        if isinstance(stmt, BreakStmtNode):
+            return [f"{sp}break"]
+        if isinstance(stmt, ContinueStmtNode):
+            return [f"{sp}continue"]
+        if isinstance(stmt, ValveStmtNode):
+            self._warn_unsupported(stmt.op_kind, "Lowered to safe no-op on FinalSpark Neuroplatform target.")
+            return [f"{sp}# W_SUBSTRATE_UNSUPPORTED_OP: safe no-op for {stmt.op_kind}"]
         if isinstance(stmt, ExprStmtNode):
             if isinstance(stmt.expr, DomainCallNode) and self._is_wetware_call(stmt.expr.func_name):
                 self._warn_unsupported(stmt.expr.func_name, "Lowered to safe no-op on FinalSpark Neuroplatform target.")
@@ -2347,7 +2612,7 @@ def compile_to_cl_sdk(source_text: str, filename: str = "<stdin>", bypass_safety
 
     lexer = Lexer(source_text)
     tokens = lexer.tokenize()
-    parser = Parser(tokens, source_text=source_text)
+    parser = Parser(tokens, source_text=source_text, filename=filename)
     ast = parser.parse()
     _run_neuromorphic_semantic_check(ast, filename=filename, bypass_safety=bypass_safety)
     return emit_cl_sdk(ast)
@@ -2360,7 +2625,7 @@ def compile_to_neuroplatform(source_text: str, filename: str = "<stdin>", bypass
 
     lexer = Lexer(source_text)
     tokens = lexer.tokenize()
-    parser = Parser(tokens, source_text=source_text)
+    parser = Parser(tokens, source_text=source_text, filename=filename)
     ast = parser.parse()
     _run_neuromorphic_semantic_check(ast, filename=filename, bypass_safety=bypass_safety)
     return emit_neuroplatform(ast)

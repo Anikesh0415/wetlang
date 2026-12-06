@@ -9,6 +9,7 @@ from compiler.token import (
     TokenType,
     Dimension,
     KEYWORDS,
+    ALL_KEYWORDS,
     UNIT_SUFFIXES,
     SORTED_UNIT_SUFFIXES,
 )
@@ -148,11 +149,13 @@ class Lexer:
         while self._peek() is not None and self._peek().isdigit():
             self._advance()
 
-        # Check for fractional part
+        # Check for fractional part (with two-char lookahead to preserve range '..')
         is_float = False
-        if self._peek() == '.' and self._peek(1) is not None and self._peek(1).isdigit():
-            # Ensure it's not a range operator '..'
-            if self._peek(1) != '.':
+        if self._peek() == '.':
+            if self._peek(1) == '.':
+                # Range operator '..' follows; leave '.' for operator scanner
+                pass
+            elif self._peek(1) is not None and self._peek(1).isdigit():
                 is_float = True
                 self._advance() # consume '.'
                 while self._peek() is not None and self._peek().isdigit():
@@ -204,7 +207,8 @@ class Lexer:
                 column=start_col,
                 dimension=dim,
                 si_value=si_val,
-                raw_text=raw_full
+                raw_text=raw_full,
+                unit_suffix=matched_suffix
             )
 
         # Normal numeric literal
@@ -285,8 +289,8 @@ class Lexer:
         text = self.source[start_offset:self.cursor]
 
         # Check keyword table
-        if text in KEYWORDS:
-            tok_type = KEYWORDS[text]
+        if text in ALL_KEYWORDS:
+            tok_type = ALL_KEYWORDS[text]
             if tok_type == TokenType.TRUE:
                 return Token(
                     type=TokenType.BOOL_LIT,

@@ -5,6 +5,7 @@ Command-line compiler and disassembler for WetLang (.wet -> .wbc).
 
 import sys
 import argparse
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from compiler.lexer import Lexer, LexerError
 from compiler.parser import Parser, ParseError
-from compiler.semantic import SemanticAnalyzer, SemanticError
+from compiler.semantic import SemanticAnalyzer, SemanticError, check_source
 from compiler.emitter import (
     BytecodeEmitter,
     disassemble,
@@ -35,7 +36,7 @@ def format_ast(node: ASTNode, indent: int = 0) -> str:
     sp = "  " * indent
     lines = [f"{sp}{node.__class__.__name__}"]
     for k, v in node.__dict__.items():
-        if k in ("line", "column"):
+        if k in ("line", "column", "span", "node_id"):
             continue
         if isinstance(v, ASTNode):
             lines.append(f"{sp}  {k}:")
@@ -63,6 +64,7 @@ def main(argv=None) -> int:
     parser.add_argument("--target", choices=["sim", "finalspark", "spinnaker", "embedded", "loihi2"], default="sim", help="Target architecture (Project Janus)")
     parser.add_argument("--disasm", action="store_true", help="Print disassembly of compiled bytecode")
     parser.add_argument("--dump-ast", action="store_true", help="Dump Abstract Syntax Tree to stdout")
+    parser.add_argument("--json", "--diagnostics-json", dest="diagnostics_json", action="store_true", help="Emit compiler diagnostics as JSON with source spans")
 
     args = parser.parse_args(argv)
 
@@ -74,10 +76,16 @@ def main(argv=None) -> int:
         with open(args.source, "r", encoding="utf-8") as f:
             source_text = f.read()
 
+        if args.diagnostics_json:
+            diagnostics = check_source(source_text, filename=args.source)
+            print(json.dumps([d.to_dict() for d in diagnostics], indent=2))
+            has_errors = any(d.severity == "error" for d in diagnostics)
+            return 2 if has_errors else 0
+
         # Step 1 & 2: Tokenize and Parse
         lexer = Lexer(source_text)
         tokens = lexer.tokenize()
-        parser_inst = Parser(tokens, source_text=source_text)
+        parser_inst = Parser(tokens, source_text=source_text, filename=args.source)
         ast = parser_inst.parse()
 
         if args.dump_ast:

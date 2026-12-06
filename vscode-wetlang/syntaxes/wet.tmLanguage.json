@@ -61,7 +61,7 @@
       "patterns": [
         {
           "name": "constant.numeric.physical.wet",
-          "match": "\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?(uL/min|mL/min|cm2|mm2|um2|ms|us|mV|uV|uA|nA|pA|nC|pC|Hz|mm|um|uL|mL|rpm|degC|kPa|mmHg|Pa|kOhm|MOhm|Ohm|mS|uS|nS|S|V|A|C|s)\\b"
+          "match": "\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?(uL/min|mL/min|mmHg|degC|kOhm|MOhm|mbar|um2|mm2|cm2|Ohm|kHz|MHz|min|kPa|rpm|ms|us|ns|hr|mV|uV|mA|uA|nA|pA|uC|nC|pC|Hz|mm|cm|um|m2|uL|mL|Pa|mS|uS|nS|uM|mM|nM|s|V|A|C|m|S)\\b"
         }
       ]
     },
@@ -69,7 +69,7 @@
       "patterns": [
         {
           "name": "constant.numeric.float.wet",
-          "match": "\\b\\d+\\.\\d+(?:[eE][+-]?\\d+)?\\b"
+          "match": "\\b\\d+(?:\\.\\d+[eE][+-]?\\d+|\\.\\d+|[eE][+-]?\\d+)\\b"
         },
         {
           "name": "constant.numeric.integer.wet",
@@ -81,11 +81,11 @@
       "patterns": [
         {
           "name": "keyword.control.wet",
-          "match": "\\b(if|else|while|for|in|return)\\b"
+          "match": "\\b(if|else|while|for|in|return|break|continue|max_iter)\\b"
         },
         {
           "name": "keyword.declaration.wet",
-          "match": "\\b(fn|let|mut)\\b"
+          "match": "\\b(fn|let|mut|const)\\b"
         },
         {
           "name": "storage.type.primitive.wet",
@@ -93,7 +93,7 @@
         },
         {
           "name": "storage.type.dimension.wet",
-          "match": "\\b(Voltage|Current|Time|Frequency|Length|Charge|Resistance|Conductance)\\b"
+          "match": "\\b(Voltage|Current|Time|Frequency|Length|Charge|Resistance|Conductance|Area|Volume|FlowRate|Pressure|Temperature|Concentration)\\b"
         },
         {
           "name": "entity.name.type.channel_mode.wet",
@@ -101,7 +101,7 @@
         },
         {
           "name": "keyword.hardware.wet",
-          "match": "\\b(grid|channel|mode|organoid|tissue|connect|port|pump|valve|motor|sensor|actuator)\\b"
+          "match": "\\b(grid|channel|mode|organoid|tissue|connect|port|pump|valve|motor|sensor|actuator|region|channel_group|route|safety)\\b"
         },
         {
           "name": "keyword.stream.wet",

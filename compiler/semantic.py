@@ -7,6 +7,7 @@ Pass 2: Type Checking, Dimensional Homogeneity, and Static Voltage Clamp Check.
 Pass 3: Control Flow Graph (CFG) Construction & Loop-Yield Verification.
 """
 
+import math
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Set, Tuple, Any
 from compiler.lexer import Lexer
@@ -16,10 +17,20 @@ from compiler.token import Dimension
 from compiler.ast_nodes import (
     ASTNode,
     ASTVisitor,
+    SourceSpan,
     ProgramNode,
     OrganoidDeclNode,
     ConnectDeclNode,
     PortDeclNode,
+    HardwareDeclNode,
+    PumpDeclNode,
+    ValveDeclNode,
+    MotorDeclNode,
+    SensorDeclNode,
+    ActuatorDeclNode,
+    RegionDeclNode,
+    RouteDeclNode,
+    SafetyBlockNode,
     GridDeclNode,
     ChannelDeclNode,
     FnDeclNode,
@@ -28,13 +39,18 @@ from compiler.ast_nodes import (
     StreamItemNode,
     BlockNode,
     LetStmtNode,
+    ConstDeclNode,
     AssignStmtNode,
     StimStmtNode,
+    SetBlankingStmtNode,
+    ValveStmtNode,
     ModulateStmtNode,
     SyncTickStmtNode,
     IfStmtNode,
     WhileStmtNode,
     ForStmtNode,
+    BreakStmtNode,
+    ContinueStmtNode,
     ReturnStmtNode,
     ExprStmtNode,
     BinaryOpNode,
@@ -44,6 +60,10 @@ from compiler.ast_nodes import (
     IdentifierNode,
     CallNode,
     IndexNode,
+    MemberAccessNode,
+    RegionSliceNode,
+    ArrayLiteralNode,
+    ArrayRepeatNode,
     RangeNode,
     DomainCallNode,
 )
@@ -57,6 +77,17 @@ class Diagnostic:
     severity: str  # "error" or "warning"
     code: str
     message: str
+    span: Optional[SourceSpan] = None
+
+    def __post_init__(self) -> None:
+        if self.span is None:
+            self.span = SourceSpan(
+                file=self.file,
+                start_line=self.line,
+                start_col=self.column,
+                end_line=self.line,
+                end_col=self.column,
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -66,6 +97,7 @@ class Diagnostic:
             "severity": self.severity,
             "code": self.code,
             "message": self.message,
+            "span": asdict(self.span) if self.span is not None else None,
         }
 
 
@@ -129,20 +161,34 @@ class SemanticAnalyzer:
         self.mea_grids: Dict[str, Tuple[int, int]] = {} # grid_name -> (rows, cols)
         self.node_dimensions: Dict[int, Dimension] = {}
         self.const_int_values: Dict[str, int] = {}
+        self.electrode_area_m2: float = 5000.0 * 1e-12  # m² (default 5000 µm²)
         self.electrode_area_um2: float = 5000.0
         self.electrode_area_cm2: float = 5000.0 * 1e-8  # cm² (default 5000 µm²)
         self.j_limit_ua_cm2: float = 30.0
         self.z_magnitude_ohms: float = 100000.0
         self.dynamic_eis_clamp_enabled: bool = False
+        self.water_window_min_v: float = -1.2
+        self.water_window_max_v: float = 1.2
+        self.max_charge_per_phase_c: float = 0.5e-9
+        self.shannon_k_limit: float = 1.75
 
-    def report_error(self, message: str, line: int = 0, column: int = 0, error_code: str = "ERR_SEMANTIC", severity: str = "error") -> None:
+    def report_error(
+        self,
+        message: str,
+        line: int = 0,
+        column: int = 0,
+        error_code: str = "ERR_SEMANTIC",
+        severity: str = "error",
+        span: Optional[SourceSpan] = None,
+    ) -> None:
         diag = Diagnostic(
             file=self.filename,
             line=line,
             column=column,
             severity=severity,
             code=error_code,
-            message=message
+            message=message,
+            span=span,
         )
         self.diagnostics.append(diag)
         if not self.collect_diagnostics and severity == "error":
@@ -168,6 +214,8 @@ class SemanticAnalyzer:
             ("read_voltage", "fn", Dimension.VOLTAGE),
             ("pop_firing_rate", "fn", Dimension.FREQUENCY),
             ("read_population_rate", "fn", Dimension.FREQUENCY),
+            ("read_pressure", "fn", Dimension.PRESSURE),
+            ("read_temperature", "fn", Dimension.TEMPERATURE),
             ("abs", "fn", Dimension.NONE),
             ("float", "fn", Dimension.NONE),
             ("int", "fn", Dimension.NONE),
@@ -217,10 +265,17 @@ class _Pass1Visitor(ASTVisitor):
     def __init__(self, analyzer: SemanticAnalyzer):
         self.analyzer: SemanticAnalyzer = analyzer
         self.const_int_values: Dict[str, int] = {}
+        self.const_dim_values: Dict[str, Tuple[float, Dimension]] = {}
         self.ref_channels: set = set()
         self.rec_only_channels: set = set()
         self.ref_channel_indices: set = set()
         self.rec_only_channel_indices: set = set()
+        self.loop_depth: int = 0
+        self.hardware_kinds: Dict[str, str] = {}
+        self.region_targets: Dict[str, ASTNode] = {}
+        self.region_modes: Dict[str, Optional[str]] = {}
+        self.routed_readout_channels: int = 0
+        self.routed_stim_channels: int = 0
 
     def visit_ProgramNode(self, node: ProgramNode) -> None:
         for decl in node.declarations:
@@ -292,26 +347,85 @@ class _Pass1Visitor(ASTVisitor):
                         self.analyzer.z_magnitude_ohms = val
                         self.analyzer.dynamic_eis_clamp_enabled = True
                 elif "area" in k_lower or "electrode_area" in k_lower:
-                    if isinstance(v, PhysicalLiteralNode) and v.dimension == Dimension.AREA:
-                        # si_value already in cm² (from UNIT_SUFFIXES scale factors)
-                        self.analyzer.electrode_area_cm2 = float(v.si_value)
-                        self.analyzer.electrode_area_um2 = float(v.si_value) / 1e-8
-                    else:
-                        val = self._extract_float_from_node(v)
-                        if val is not None:
-                            self.analyzer.electrode_area_um2 = val
-                            self.analyzer.electrode_area_cm2 = val * 1e-8  # assume µm²
+                    val, dim = self._extract_dim_float_from_node(v)
+                    if val is not None and dim == Dimension.AREA:
+                        # si_value is unified in SI m²
+                        self.analyzer.electrode_area_m2 = val
+                        self.analyzer.electrode_area_cm2 = val * 1e4
+                        self.analyzer.electrode_area_um2 = val * 1e12
+                    elif val is not None:
+                        self.analyzer.electrode_area_um2 = val
+                        self.analyzer.electrode_area_m2 = val * 1e-12
+                        self.analyzer.electrode_area_cm2 = val * 1e-8  # assume µm²
                 elif "eis" in k_lower or "clamp" in k_lower:
                     self.analyzer.dynamic_eis_clamp_enabled = True
 
     def _extract_float_from_node(self, node: Any) -> Optional[float]:
+        val, _ = self._extract_dim_float_from_node(node)
+        return val
+
+    def _extract_dim_float_from_node(self, node: Any) -> Tuple[Optional[float], Dimension]:
         if isinstance(node, PhysicalLiteralNode):
-            return float(node.si_value)
+            return float(node.si_value), node.dimension
         if isinstance(node, LiteralNode) and node.type_name in ("int", "float"):
-            return float(node.value)
+            return float(node.value), Dimension.NONE
+        if isinstance(node, UnaryOpNode):
+            sub, dim = self._extract_dim_float_from_node(node.operand)
+            if sub is None:
+                return None, Dimension.NONE
+            if node.op == "-":
+                return -sub, dim
+            if node.op == "+":
+                return sub, dim
+            return None, Dimension.NONE
+        if isinstance(node, BinaryOpNode):
+            lval, ldim = self._extract_dim_float_from_node(node.left)
+            rval, rdim = self._extract_dim_float_from_node(node.right)
+            if lval is None or rval is None:
+                return None, Dimension.NONE
+            if node.op == "+":
+                res_dim = ldim if ldim != Dimension.NONE else rdim
+                return lval + rval, res_dim
+            if node.op == "-":
+                res_dim = ldim if ldim != Dimension.NONE else rdim
+                return lval - rval, res_dim
+            if node.op == "*":
+                if ldim == Dimension.LENGTH and rdim == Dimension.LENGTH:
+                    res_dim = Dimension.AREA
+                elif (ldim == Dimension.AREA and rdim == Dimension.LENGTH) or (ldim == Dimension.LENGTH and rdim == Dimension.AREA):
+                    res_dim = Dimension.VOLUME
+                elif ldim == Dimension.NONE:
+                    res_dim = rdim
+                elif rdim == Dimension.NONE:
+                    res_dim = ldim
+                else:
+                    res_dim = Dimension.NONE
+                return lval * rval, res_dim
+            if node.op == "/":
+                if abs(rval) < 1e-18:
+                    return None, Dimension.NONE
+                if ldim == rdim and ldim != Dimension.NONE:
+                    res_dim = Dimension.NONE
+                elif ldim == Dimension.AREA and rdim == Dimension.LENGTH:
+                    res_dim = Dimension.LENGTH
+                elif ldim == Dimension.VOLUME and rdim == Dimension.LENGTH:
+                    res_dim = Dimension.AREA
+                elif ldim == Dimension.VOLUME and rdim == Dimension.AREA:
+                    res_dim = Dimension.LENGTH
+                elif rdim == Dimension.NONE:
+                    res_dim = ldim
+                else:
+                    res_dim = Dimension.NONE
+                return lval / rval, res_dim
+        if isinstance(node, IdentifierNode):
+            if hasattr(self, "const_dim_values") and node.name in self.const_dim_values:
+                return self.const_dim_values[node.name]
+            if hasattr(self, "const_int_values") and node.name in self.const_int_values:
+                return float(self.const_int_values[node.name]), Dimension.NONE
+            return None, Dimension.NONE
         if isinstance(node, (int, float)):
-            return float(node)
-        return None
+            return float(node), Dimension.NONE
+        return None, Dimension.NONE
 
     def visit_ConnectDeclNode(self, node: ConnectDeclNode) -> None:
         pass
@@ -320,6 +434,166 @@ class _Pass1Visitor(ASTVisitor):
         if self.analyzer.current_scope.is_local(node.name):
             self.analyzer.report_error(f"Redeclared identifier '{node.name}'", node.line, node.column, "ERR_REDECLARED_IDENTIFIER")
         self.analyzer.current_scope.define(Symbol(node.name, "port", Dimension.NONE, False, node))
+        if getattr(node, "target", None) is not None:
+            self.visit(node.target)
+        for pv in getattr(node, "properties", {}).values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_HardwareDeclNode(self, node: HardwareDeclNode) -> None:
+        if self.analyzer.current_scope.is_local(node.name):
+            self.analyzer.report_error(f"Redeclared identifier '{node.name}'", node.line, node.column, "ERR_REDECLARED_IDENTIFIER")
+        self.hardware_kinds[node.name] = node.kind
+        self.analyzer.current_scope.define(Symbol(node.name, node.kind, Dimension.NONE, False, node))
+        if node.target is not None:
+            self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_PumpDeclNode(self, node: PumpDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ValveDeclNode(self, node: ValveDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_MotorDeclNode(self, node: MotorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_SensorDeclNode(self, node: SensorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ActuatorDeclNode(self, node: ActuatorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_RegionDeclNode(self, node: RegionDeclNode) -> None:
+        if self.analyzer.current_scope.is_local(node.name):
+            self.analyzer.report_error(f"Redeclared identifier '{node.name}'", node.line, node.column, "ERR_REDECLARED_IDENTIFIER")
+        self.analyzer.current_scope.define(Symbol(node.name, "region", Dimension.NONE, False, node))
+        if node.target is not None:
+            self.region_targets[node.name] = node.target
+            self.region_modes[node.name] = node.mode
+            self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def _count_route_channels(self, expr: Optional[ASTNode]) -> Optional[int]:
+        if expr is None:
+            return None
+        if isinstance(expr, IdentifierNode):
+            if expr.name in self.region_targets:
+                return self._count_route_channels(self.region_targets[expr.name])
+            if expr.name in self.analyzer.mea_grids:
+                r, c = self.analyzer.mea_grids[expr.name]
+                return r * c
+            if expr.name in self.const_int_values:
+                return 1
+            sym = self.analyzer.current_scope.resolve(expr.name)
+            if sym is not None and sym.type_name == "channel":
+                return 1
+            return None
+        if isinstance(expr, RegionSliceNode):
+            if len(expr.slices) == 2:
+                spans: List[int] = []
+                for sl in expr.slices:
+                    if isinstance(sl, RangeNode):
+                        s_val = self._extract_int_constant(sl.start)
+                        e_val = self._extract_int_constant(sl.end)
+                        if s_val is None or e_val is None:
+                            return None
+                        spans.append(max(0, e_val - s_val))
+                    else:
+                        spans.append(1)
+                return spans[0] * spans[1]
+            if len(expr.slices) == 1:
+                sl = expr.slices[0]
+                if isinstance(sl, RangeNode):
+                    s_val = self._extract_int_constant(sl.start)
+                    e_val = self._extract_int_constant(sl.end)
+                    if s_val is not None and e_val is not None:
+                        return max(0, e_val - s_val)
+                    return None
+                return 1
+        if isinstance(expr, RangeNode):
+            s_val = self._extract_int_constant(expr.start)
+            e_val = self._extract_int_constant(expr.end)
+            if s_val is not None and e_val is not None:
+                return max(0, e_val - s_val)
+            return None
+        if isinstance(expr, IndexNode):
+            return 1
+        if isinstance(expr, ArrayLiteralNode):
+            return len(expr.elements)
+        if isinstance(expr, ArrayRepeatNode):
+            cnt = self._extract_int_constant(expr.count)
+            return cnt if cnt is not None and cnt >= 0 else None
+        return None
+
+    def visit_RouteDeclNode(self, node: RouteDeclNode) -> None:
+        if node.name:
+            if self.analyzer.current_scope.is_local(node.name):
+                self.analyzer.report_error(f"Redeclared identifier '{node.name}'", node.line, node.column, "ERR_REDECLARED_IDENTIFIER")
+            self.analyzer.current_scope.define(Symbol(node.name, "route", Dimension.NONE, False, node))
+        if node.source is not None:
+            self.visit(node.source)
+        if node.target is not None:
+            if not isinstance(node.target, IdentifierNode) or (
+                self.analyzer.current_scope.resolve(node.target.name) is not None
+                or node.target.name in self.analyzer.mea_grids
+            ):
+                self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+        # Static HD-MEA switch-matrix routing capacity enforcement (<=1024 readout, <=32 stim)
+        ch_count = self._count_route_channels(node.source)
+        if ch_count is None:
+            ch_count = self._count_route_channels(node.target)
+
+        mode_str = (node.mode or "").lower()
+        if not mode_str and isinstance(node.source, IdentifierNode) and node.source.name in self.region_modes:
+            mode_str = (self.region_modes[node.source.name] or "").lower()
+        tgt_name = node.target.name.lower() if isinstance(node.target, IdentifierNode) else ""
+
+        is_stim = ("stim" in mode_str) or ("stim" in tgt_name) or ("dac" in tgt_name) or ("bidirectional" in mode_str)
+        is_readout = (
+            ("readout" in mode_str)
+            or ("sense" in mode_str)
+            or ("readout" in tgt_name)
+            or ("adc" in tgt_name)
+            or ("spike" in tgt_name)
+            or ("bidirectional" in mode_str)
+            or (not is_stim)
+        )
+
+        if ch_count is not None:
+            if is_stim:
+                self.routed_stim_channels += ch_count
+                if self.routed_stim_channels > 32:
+                    self.analyzer.report_error(
+                        f"HD-MEA switch-matrix stim routing capacity exceeded: {self.routed_stim_channels} channels routed to stimulation drivers (max 32)",
+                        node.line, node.column, "ERR_ROUTING_CAPACITY_EXCEEDED"
+                    )
+            if is_readout:
+                self.routed_readout_channels += ch_count
+                if self.routed_readout_channels > 1024:
+                    self.analyzer.report_error(
+                        f"HD-MEA switch-matrix readout routing capacity exceeded: {self.routed_readout_channels} channels routed to readout amplifiers (max 1024)",
+                        node.line, node.column, "ERR_ROUTING_CAPACITY_EXCEEDED"
+                    )
+
+    def visit_SafetyBlockNode(self, node: SafetyBlockNode) -> None:
+        for k, pv in node.properties.items():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+            if str(k).lower() in ("area", "electrode_area"):
+                val, dim = self._extract_dim_float_from_node(pv)
+                if val is not None and dim == Dimension.AREA and val > 0:
+                    self.analyzer.electrode_area_m2 = val
+                    self.analyzer.electrode_area_cm2 = val * 1e4
+                    self.analyzer.electrode_area_um2 = val * 1e12
 
     def visit_FnDeclNode(self, node: FnDeclNode) -> None:
         if self.analyzer.current_scope.is_local(node.name):
@@ -349,9 +623,13 @@ class _Pass1Visitor(ASTVisitor):
         prev_scope = self.analyzer.current_scope
         self.analyzer.current_scope = stream_scope
 
-        for item in node.items:
-            if item.kind == "cycle" and item.cycle_block is not None:
-                self.visit(item.cycle_block)
+        self.loop_depth += 1
+        try:
+            for item in node.items:
+                if item.kind == "cycle" and item.cycle_block is not None:
+                    self.visit(item.cycle_block)
+        finally:
+            self.loop_depth -= 1
 
         self.analyzer.current_scope = prev_scope
 
@@ -377,6 +655,12 @@ class _Pass1Visitor(ASTVisitor):
             if val is not None and not node.is_mut:
                 self.const_int_values[node.name] = val
                 self.analyzer.const_int_values[node.name] = val
+            dval, ddim = self._extract_dim_float_from_node(node.initializer)
+            if dval is not None and not node.is_mut:
+                self.const_dim_values[node.name] = (dval, ddim)
+
+    def visit_ConstDeclNode(self, node: ConstDeclNode) -> None:
+        self.visit_LetStmtNode(node)
 
     def visit_AssignStmtNode(self, node: AssignStmtNode) -> None:
         self.visit(node.target)
@@ -409,6 +693,8 @@ class _Pass1Visitor(ASTVisitor):
                 )
         self.visit(node.channel)
         self.visit(node.voltage)
+        if getattr(node, "voltage2", None) is not None:
+            self.visit(node.voltage2)
         self.visit(node.phase1)
         self.visit(node.phase2)
         if node.interphase is not None:
@@ -420,8 +706,16 @@ class _Pass1Visitor(ASTVisitor):
 
     def visit_SetBlankingStmtNode(self, node: "SetBlankingStmtNode") -> None:  # type: ignore[name-defined]
         if node.channel is not None:
+            self._check_coordinate_bounds(node.channel)
             self.visit(node.channel)
-        self.visit(node.duration)
+        if node.duration is not None:
+            self.visit(node.duration)
+
+    def visit_ValveStmtNode(self, node: ValveStmtNode) -> None:
+        if node.valve_id is not None:
+            self.visit(node.valve_id)
+        if node.state is not None:
+            self.visit(node.state)
 
     def visit_SyncTickStmtNode(self, node: SyncTickStmtNode) -> None:
         if node.count is not None:
@@ -435,7 +729,13 @@ class _Pass1Visitor(ASTVisitor):
 
     def visit_WhileStmtNode(self, node: WhileStmtNode) -> None:
         self.visit(node.condition)
-        self.visit(node.body)
+        if getattr(node, "max_iter", None) is not None:
+            self.visit(node.max_iter)
+        self.loop_depth += 1
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_depth -= 1
 
     def visit_ForStmtNode(self, node: ForStmtNode) -> None:
         for_scope = Scope(parent=self.analyzer.current_scope, name="for")
@@ -445,9 +745,29 @@ class _Pass1Visitor(ASTVisitor):
         for_scope.define(Symbol(node.var_name, "int", Dimension.NONE, False, node))
         self.visit(node.range_start)
         self.visit(node.range_end)
-        self.visit(node.body)
+        if getattr(node, "max_iter", None) is not None:
+            self.visit(node.max_iter)
+        self.loop_depth += 1
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_depth -= 1
 
         self.analyzer.current_scope = prev_scope
+
+    def visit_BreakStmtNode(self, node: BreakStmtNode) -> None:
+        if self.loop_depth <= 0:
+            self.analyzer.report_error(
+                "'break' statement outside of loop",
+                node.line, node.column, "ERR_BREAK_OUTSIDE_LOOP"
+            )
+
+    def visit_ContinueStmtNode(self, node: ContinueStmtNode) -> None:
+        if self.loop_depth <= 0:
+            self.analyzer.report_error(
+                "'continue' statement outside of loop",
+                node.line, node.column, "ERR_CONTINUE_OUTSIDE_LOOP"
+            )
 
     def visit_ReturnStmtNode(self, node: ReturnStmtNode) -> None:
         if node.value is not None:
@@ -473,6 +793,75 @@ class _Pass1Visitor(ASTVisitor):
         self.visit(node.target)
         for idx in node.indices:
             self.visit(idx)
+
+    def visit_MemberAccessNode(self, node: MemberAccessNode) -> None:
+        self.visit(node.obj)
+
+    def visit_RegionSliceNode(self, node: RegionSliceNode) -> None:
+        self._check_region_slice_bounds(node)
+        self.visit(node.target)
+        for sl in node.slices:
+            self.visit(sl)
+
+    def visit_ArrayLiteralNode(self, node: ArrayLiteralNode) -> None:
+        for elem in node.elements:
+            self.visit(elem)
+
+    def visit_ArrayRepeatNode(self, node: ArrayRepeatNode) -> None:
+        self.visit(node.value)
+        self.visit(node.count)
+
+    def _check_region_slice_bounds(self, node: RegionSliceNode) -> None:
+        max_r, max_c, max_total = 8, 8, 64
+        if isinstance(node.target, IdentifierNode) and node.target.name in self.analyzer.mea_grids:
+            max_r, max_c = self.analyzer.mea_grids[node.target.name]
+            max_total = max_r * max_c
+        elif self.analyzer.mea_grids:
+            first_grid = next(iter(self.analyzer.mea_grids.values()))
+            max_r, max_c = first_grid
+            max_total = max_r * max_c
+
+        if len(node.slices) == 2:
+            limits = (max_r, max_c)
+            labels = ("row", "col")
+            for idx, sl in enumerate(node.slices):
+                if isinstance(sl, RangeNode):
+                    s_val = self._extract_int_constant(sl.start)
+                    e_val = self._extract_int_constant(sl.end)
+                    if s_val is not None and (s_val < 0 or s_val >= limits[idx]):
+                        self.analyzer.report_error(
+                            f"Region slice {labels[idx]} start {s_val} out of bounds [0..{limits[idx] - 1}]",
+                            sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                        )
+                    if e_val is not None and (e_val < 0 or e_val > limits[idx]):
+                        self.analyzer.report_error(
+                            f"Region slice {labels[idx]} end {e_val} out of bounds [0..{limits[idx]}]",
+                            sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                        )
+                    if s_val is not None and e_val is not None and s_val >= e_val:
+                        self.analyzer.report_error(
+                            f"Region slice {labels[idx]} range {s_val}..{e_val} is empty or inverted (start must be < end)",
+                            sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                        )
+        elif len(node.slices) == 1 and isinstance(node.slices[0], RangeNode):
+            sl = node.slices[0]
+            s_val = self._extract_int_constant(sl.start)
+            e_val = self._extract_int_constant(sl.end)
+            if s_val is not None and (s_val < 0 or s_val >= max_total):
+                self.analyzer.report_error(
+                    f"Region slice start {s_val} out of bounds [0..{max_total - 1}]",
+                    sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                )
+            if e_val is not None and (e_val < 0 or e_val > max_total):
+                self.analyzer.report_error(
+                    f"Region slice end {e_val} out of bounds [0..{max_total}]",
+                    sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                )
+            if s_val is not None and e_val is not None and s_val >= e_val:
+                self.analyzer.report_error(
+                    f"Region slice range {s_val}..{e_val} is empty or inverted (start must be < end)",
+                    sl.line, sl.column, "ERR_ELECTRODE_OUT_OF_BOUNDS"
+                )
 
     def visit_DomainCallNode(self, node: DomainCallNode) -> None:
         if node.func_name in ("read_spikes", "read_voltage") and len(node.args) > 0:
@@ -518,6 +907,16 @@ class _Pass1Visitor(ASTVisitor):
             self.visit(arg)
 
     def visit_IdentifierNode(self, node: IdentifierNode) -> None:
+    sym = self.current_scope.resolve(node.name)
+    if sym is not None:
+        self.node_dimensions[id(node)] = sym.dimension
+        if id(sym) in self.tracked_uninit_vars and id(sym) not in self.definitely_initialized:
+            self.analyzer.report_error(
+                f"Variable '{node.name}' may be used before initialization",
+                node.line, node.column, "ERR_UNINITIALIZED_VARIABLE"
+            )
+    else:
+        self.node_dimensions[id(node)] = Dimension.FLOAT64
         sym = self.analyzer.current_scope.resolve(node.name)
         if sym is None:
             # Check if it's a known grid
@@ -630,6 +1029,12 @@ class _Pass1Visitor(ASTVisitor):
             "Charge": Dimension.CHARGE,
             "Resistance": Dimension.RESISTANCE,
             "Conductance": Dimension.CONDUCTANCE,
+            "Area": Dimension.AREA,
+            "Volume": Dimension.VOLUME,
+            "FlowRate": Dimension.FLOW_RATE,
+            "Pressure": Dimension.PRESSURE,
+            "Temperature": Dimension.TEMPERATURE,
+            "Concentration": Dimension.CONCENTRATION,
         }
         return mapping.get(tname, Dimension.NONE)
 
@@ -644,7 +1049,11 @@ class _Pass2Visitor(ASTVisitor):
         self.current_scope: Scope = analyzer.global_scope
         self.node_dimensions: Dict[int, Dimension] = {}
         self.const_values: Dict[str, float] = {}
+        self.const_int_values: Dict[str, int] = {}
+        self.const_expr_names: Set[str] = set()
         self.known_values: Dict[str, Optional[float]] = {}
+        self.tracked_uninit_vars: Set[int] = set()
+        self.definitely_initialized: Set[int] = set()
 
     def visit_ProgramNode(self, node: ProgramNode) -> None:
         for decl in node.declarations:
@@ -665,7 +1074,11 @@ class _Pass2Visitor(ASTVisitor):
         # Under active laminar perfusion (Re > 0, Sc ~ 350), Sherwood number scales via
         # Acrivos-Taylor / Froessling relation: Sh = 2 + 0.6 * Re^(1/2) * Sc^(1/3), restoring C_surface -> C_bulk.
         if node.radius is not None:
-            r_val = getattr(node.radius, "si_value", 0.0)
+            r_val = getattr(node.radius, "si_value", None)
+            if r_val is None:
+                r_val = self._extract_float_si_value(node.radius)
+            if r_val is None:
+                r_val = 0.0
             r_um = r_val * 1e6
 
             # 1. Unperfused threshold: R > 200 um without perfusion causes core necrosis
@@ -700,26 +1113,273 @@ class _Pass2Visitor(ASTVisitor):
                         node.line, node.column, "ERR_AVASCULAR_CORE_NECROSIS"
                     )
 
+    def _unwrap_root_name(self, node: Optional[ASTNode]) -> Optional[str]:
+        cur = node
+        while isinstance(cur, (MemberAccessNode, IndexNode)):
+            cur = cur.obj if isinstance(cur, MemberAccessNode) else cur.target
+        return getattr(cur, "name", None)
+
     def visit_ConnectDeclNode(self, node: ConnectDeclNode) -> None:
-        src_name = getattr(node.source, "name", None)
-        tgt_name = getattr(node.target, "name", None)
+        src_name = self._unwrap_root_name(node.source)
+        tgt_name = self._unwrap_root_name(node.target)
         if src_name and not self.current_scope.resolve(src_name):
             self.analyzer.report_error(f"Undefined connect source '{src_name}'", node.line, node.column, "ERR_UNDEFINED_IDENTIFIER")
         if tgt_name and not self.current_scope.resolve(tgt_name):
             self.analyzer.report_error(f"Undefined connect target '{tgt_name}'", node.line, node.column, "ERR_UNDEFINED_IDENTIFIER")
 
     def visit_PortDeclNode(self, node: PortDeclNode) -> None:
-        pass
+        if getattr(node, "target", None) is not None:
+            self.visit(node.target)
+        for pv in getattr(node, "properties", {}).values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_HardwareDeclNode(self, node: HardwareDeclNode) -> None:
+        if node.target is not None:
+            self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_PumpDeclNode(self, node: PumpDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ValveDeclNode(self, node: ValveDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_MotorDeclNode(self, node: MotorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_SensorDeclNode(self, node: SensorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_ActuatorDeclNode(self, node: ActuatorDeclNode) -> None:
+        self.visit_HardwareDeclNode(node)
+
+    def visit_RegionDeclNode(self, node: RegionDeclNode) -> None:
+        if node.target is not None:
+            self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_RouteDeclNode(self, node: RouteDeclNode) -> None:
+        if node.source is not None:
+            self.visit(node.source)
+        if node.target is not None:
+            self.visit(node.target)
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+
+    def visit_SafetyBlockNode(self, node: SafetyBlockNode) -> None:
+        for pv in node.properties.values():
+            if isinstance(pv, ASTNode):
+                self.visit(pv)
+        if "water_window" in node.properties:
+            ww = node.properties["water_window"]
+            if not isinstance(ww, ArrayLiteralNode) or len(ww.elements) != 2:
+                self.analyzer.report_error(
+                    "safety 'water_window' must be a 2-element array [min_voltage, max_voltage]",
+                    node.line, node.column, "ERR_INVALID_SAFETY_CONFIG"
+                )
+            else:
+                lo_dim = self.get_dimension(ww.elements[0])
+                hi_dim = self.get_dimension(ww.elements[1])
+                if lo_dim not in (Dimension.VOLTAGE, Dimension.NONE) or hi_dim not in (Dimension.VOLTAGE, Dimension.NONE):
+                    self.analyzer.report_error(
+                        "safety 'water_window' bounds must have Voltage dimension",
+                        ww.line, ww.column, "ERR_INVALID_SAFETY_CONFIG"
+                    )
+                lo_v = self._extract_float_si_value(ww.elements[0])
+                hi_v = self._extract_float_si_value(ww.elements[1])
+                if lo_v is None or hi_v is None or not math.isfinite(lo_v) or not math.isfinite(hi_v):
+                    self.analyzer.report_error(
+                        "safety 'water_window' bounds must be finite compile-time constants",
+                        ww.line, ww.column, "ERR_INVALID_SAFETY_CONFIG"
+                    )
+                elif lo_v >= hi_v:
+                    self.analyzer.report_error(
+                        f"safety 'water_window' lower bound ({lo_v} V) must be strictly less than upper bound ({hi_v} V)",
+                        ww.line, ww.column, "ERR_INVALID_SAFETY_CONFIG"
+                    )
+                elif lo_v < -1.2 - 1e-9 or hi_v > 1.2 + 1e-9:
+                    self.analyzer.report_error(
+                        f"safety 'water_window' [{lo_v:.3f} V, {hi_v:.3f} V] exceeds hardware ceiling [-1.2 V, +1.2 V]",
+                        ww.line, ww.column, "ERR_SAFETY_CEILING_EXCEEDED"
+                    )
+                else:
+                    self.analyzer.water_window_min_v = max(self.analyzer.water_window_min_v, lo_v)
+                    self.analyzer.water_window_max_v = min(self.analyzer.water_window_max_v, hi_v)
+        if "max_charge_per_phase" in node.properties:
+            mc = node.properties["max_charge_per_phase"]
+            mc_dim = self.get_dimension(mc)
+            if mc_dim not in (Dimension.CHARGE, Dimension.NONE):
+                self.analyzer.report_error(
+                    "safety 'max_charge_per_phase' must have Charge dimension",
+                    mc.line, mc.column, "ERR_INVALID_SAFETY_CONFIG"
+                )
+            mc_v = self._extract_float_si_value(mc)
+            if mc_v is None or not math.isfinite(mc_v) or mc_v <= 0.0:
+                self.analyzer.report_error(
+                    "safety 'max_charge_per_phase' must be a positive finite constant",
+                    mc.line, mc.column, "ERR_INVALID_SAFETY_CONFIG"
+                )
+            elif mc_v > 0.5e-9 + 1e-18:
+                self.analyzer.report_error(
+                    f"safety 'max_charge_per_phase' ({mc_v * 1e9:.3f} nC) exceeds hardware ceiling (0.500 nC)",
+                    mc.line, mc.column, "ERR_SAFETY_CEILING_EXCEEDED"
+                )
+            else:
+                self.analyzer.max_charge_per_phase_c = min(self.analyzer.max_charge_per_phase_c, mc_v)
+        if "shannon_k_limit" in node.properties:
+            sk = node.properties["shannon_k_limit"]
+            sk_dim = self.get_dimension(sk)
+            if sk_dim != Dimension.NONE:
+                self.analyzer.report_error(
+                    "safety 'shannon_k_limit' must be dimensionless",
+                    sk.line, sk.column, "ERR_INVALID_SAFETY_CONFIG"
+                )
+            sk_v = self._extract_float_si_value(sk)
+            if sk_v is None or not math.isfinite(sk_v) or sk_v <= 0.0:
+                self.analyzer.report_error(
+                    "safety 'shannon_k_limit' must be a positive finite constant",
+                    sk.line, sk.column, "ERR_INVALID_SAFETY_CONFIG"
+                )
+            elif sk_v > 1.75 + 1e-9:
+                self.analyzer.report_error(
+                    f"safety 'shannon_k_limit' ({sk_v:.3f}) exceeds hardware ceiling (1.750)",
+                    sk.line, sk.column, "ERR_SAFETY_CEILING_EXCEEDED"
+                )
+            else:
+                self.analyzer.shannon_k_limit = min(self.analyzer.shannon_k_limit, sk_v)
+        for area_key in ("area", "electrode_area"):
+            if area_key in node.properties:
+                ea = node.properties[area_key]
+                ea_dim = self.get_dimension(ea)
+                if ea_dim != Dimension.AREA:
+                    self.analyzer.report_error(
+                        f"safety '{area_key}' must have Area dimension",
+                        ea.line, ea.column, "ERR_INVALID_SAFETY_CONFIG"
+                    )
+                ea_v = self._extract_float_si_value(ea)
+                if ea_v is None or not math.isfinite(ea_v) or ea_v <= 0.0:
+                    self.analyzer.report_error(
+                        f"safety '{area_key}' must be a positive finite constant",
+                        ea.line, ea.column, "ERR_INVALID_SAFETY_CONFIG"
+                    )
+
+    def _parse_array_type(self, type_name: Optional[str]) -> Optional[Tuple[str, str]]:
+        if not type_name:
+            return None
+        s = type_name.strip()
+        if not (s.startswith("[") and s.endswith("]")):
+            return None
+        inner = s[1:-1]
+        depth = 0
+        split_idx = -1
+        for idx, ch in enumerate(inner):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == ";" and depth == 0:
+                split_idx = idx
+                break
+        if split_idx < 0:
+            return None
+        return inner[:split_idx].strip(), inner[split_idx + 1:].strip()
+
+    def _extract_const_int_strict(self, node: ASTNode) -> Optional[int]:
+        if isinstance(node, LiteralNode) and node.type_name == "int":
+            return int(node.value)
+        if isinstance(node, UnaryOpNode):
+            inner = self._extract_const_int_strict(node.operand)
+            if inner is None:
+                return None
+            if node.op == "-":
+                return -inner
+            if node.op == "+":
+                return inner
+            return None
+        if isinstance(node, BinaryOpNode):
+            left = self._extract_const_int_strict(node.left)
+            right = self._extract_const_int_strict(node.right)
+            if left is None or right is None:
+                return None
+            if node.op == "+":
+                return left + right
+            if node.op == "-":
+                return left - right
+            if node.op == "*":
+                return left * right
+            if node.op == "/" and right != 0:
+                return left // right
+            if node.op == "%" and right != 0:
+                return left % right
+            return None
+        if isinstance(node, IdentifierNode):
+            if node.name in self.const_int_values:
+                return self.const_int_values[node.name]
+        return None
+
+    def _validate_array_type_str(self, type_name: Optional[str], line: int, column: int) -> Optional[Tuple[str, int]]:
+        parsed = self._parse_array_type(type_name)
+        if parsed is None:
+            return None
+        elem_type, size_str = parsed
+        # Recursively validate nested array element type if any
+        if elem_type.startswith("["):
+            self._validate_array_type_str(elem_type, line, column)
+        size_val: Optional[int] = None
+        try:
+            tokens = Lexer(size_str).tokenize()
+            size_expr = Parser(tokens, source_text=size_str).parse_expression()
+            size_val = self._extract_const_int_strict(size_expr)
+        except Exception:
+            size_val = None
+        if size_val is None or size_val <= 0:
+            self.analyzer.report_error(
+                f"Fixed-size array length '{size_str}' must be a positive compile-time integer constant",
+                line, column, "ERR_INVALID_ARRAY_SIZE"
+            )
+            return None
+        return elem_type, size_val
+
+    def _is_const_expr(self, expr: Optional[ASTNode]) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, (LiteralNode, PhysicalLiteralNode)):
+            return True
+        if isinstance(expr, UnaryOpNode):
+            return self._is_const_expr(expr.operand)
+        if isinstance(expr, BinaryOpNode):
+            return self._is_const_expr(expr.left) and self._is_const_expr(expr.right)
+        if isinstance(expr, ArrayLiteralNode):
+            return all(self._is_const_expr(el) for el in expr.elements)
+        if isinstance(expr, ArrayRepeatNode):
+            return self._is_const_expr(expr.value) and self._is_const_expr(expr.count)
+        if isinstance(expr, IdentifierNode):
+            sym = self.current_scope.resolve(expr.name)
+            if sym is None or sym.is_mut:
+                return False
+            return isinstance(sym.node, ConstDeclNode) or (expr.name in self.const_expr_names) or (expr.name in self.const_values)
+        return False
 
     def visit_FnDeclNode(self, node: FnDeclNode) -> None:
         fn_scope = Scope(parent=self.current_scope, name=f"fn_{node.name}")
         for param in node.params:
+            self._validate_array_type_str(param.type_name, param.line, param.column)
             dim = self._type_to_dimension(param.type_name)
             fn_scope.define(Symbol(param.name, param.type_name, dim))
         prev = self.current_scope
+        saved_init = set(self.definitely_initialized)
+        saved_known = dict(self.known_values)
         self.current_scope = fn_scope
         self.visit(node.body)
         self.current_scope = prev
+        self.definitely_initialized = saved_init
+        self.known_values = saved_known
 
     def visit_BlockNode(self, node: BlockNode) -> None:
         block_scope = Scope(parent=self.current_scope, name="block")
@@ -741,8 +1401,55 @@ class _Pass2Visitor(ASTVisitor):
                     self.const_values[node.name] = val
             else:
                 self.known_values[node.name] = None
+            if not node.is_mut:
+                int_val = self._extract_const_int_strict(node.initializer)
+                if int_val is not None:
+                    self.const_int_values[node.name] = int_val
+                if self._is_const_expr(node.initializer):
+                    self.const_expr_names.add(node.name)
         else:
             self.known_values[node.name] = None
+
+        array_spec = self._validate_array_type_str(node.type_name, node.line, node.column)
+        if array_spec is not None and node.initializer is not None:
+            elem_type, expected_len = array_spec
+            elem_dim = self._type_to_dimension(elem_type)
+            if isinstance(node.initializer, ArrayLiteralNode):
+                if len(node.initializer.elements) != expected_len:
+                    self.analyzer.report_error(
+                        f"Array initializer length {len(node.initializer.elements)} does not match declared size {expected_len}",
+                        node.initializer.line, node.initializer.column, "ERR_INVALID_ARRAY_SIZE"
+                    )
+                for el in node.initializer.elements:
+                    el_dim = self.get_dimension(el)
+                    if elem_dim != Dimension.NONE and el_dim != Dimension.NONE and el_dim != elem_dim:
+                        self.analyzer.report_error(
+                            f"Array element dimension {el_dim.value} does not match declared element type '{elem_type}' ({elem_dim.value})",
+                            el.line, el.column, "ERR_DIMENSIONAL_MISMATCH"
+                        )
+                    elif elem_type in ("int", "float", "bool", "string") and el_dim != Dimension.NONE:
+                        self.analyzer.report_error(
+                            f"Array element dimension {el_dim.value} does not match dimensionless element type '{elem_type}'",
+                            el.line, el.column, "ERR_DIMENSIONAL_MISMATCH"
+                        )
+            elif isinstance(node.initializer, ArrayRepeatNode):
+                rep_cnt = self._extract_const_int_strict(node.initializer.count)
+                if rep_cnt is not None and rep_cnt != expected_len:
+                    self.analyzer.report_error(
+                        f"Array repeat length {rep_cnt} does not match declared size {expected_len}",
+                        node.initializer.line, node.initializer.column, "ERR_INVALID_ARRAY_SIZE"
+                    )
+                val_dim = self.get_dimension(node.initializer.value)
+                if elem_dim != Dimension.NONE and val_dim != Dimension.NONE and val_dim != elem_dim:
+                    self.analyzer.report_error(
+                        f"Array repeat element dimension {val_dim.value} does not match declared element type '{elem_type}' ({elem_dim.value})",
+                        node.initializer.value.line, node.initializer.value.column, "ERR_DIMENSIONAL_MISMATCH"
+                    )
+                elif elem_type in ("int", "float", "bool", "string") and val_dim != Dimension.NONE:
+                    self.analyzer.report_error(
+                        f"Array repeat element dimension {val_dim.value} does not match dimensionless element type '{elem_type}'",
+                        node.initializer.value.line, node.initializer.value.column, "ERR_DIMENSIONAL_MISMATCH"
+                    )
 
         declared_dim = self._type_to_dimension(node.type_name) if node.type_name else Dimension.NONE
         if declared_dim != Dimension.NONE and init_dim != Dimension.NONE and declared_dim != init_dim:
@@ -754,7 +1461,19 @@ class _Pass2Visitor(ASTVisitor):
             )
 
         final_dim = declared_dim if declared_dim != Dimension.NONE else init_dim
-        self.current_scope.define(Symbol(node.name, node.type_name or "inferred", final_dim))
+        sym = Symbol(node.name, node.type_name or "inferred", final_dim, is_mut=node.is_mut, node=node)
+        self.current_scope.define(sym)
+        self.tracked_uninit_vars.add(id(sym))
+        if node.initializer is not None:
+            self.definitely_initialized.add(id(sym))
+
+    def visit_ConstDeclNode(self, node: ConstDeclNode) -> None:
+        if node.initializer is None or not self._is_const_expr(node.initializer):
+            self.analyzer.report_error(
+                f"Constant '{node.name}' initializer must be a compile-time constant expression",
+                node.line, node.column, "ERR_NON_CONST_INITIALIZER"
+            )
+        self.visit_LetStmtNode(node)
 
     def visit_AssignStmtNode(self, node: AssignStmtNode) -> None:
         self.visit(node.value)
@@ -763,13 +1482,59 @@ class _Pass2Visitor(ASTVisitor):
             val = self._extract_float_si_value(node.value)
             self.known_values[node.target.name] = val
             sym = self.current_scope.resolve(node.target.name)
-            if sym is not None and sym.dimension != Dimension.NONE and val_dim != Dimension.NONE and sym.dimension != val_dim:
-                self.analyzer.report_error(
-                    f"Cannot assign dimension {val_dim.value} to variable '{node.target.name}' with dimension {sym.dimension.value}",
-                    node.line,
-                    node.column,
-                    "ERR_DIMENSIONAL_MISMATCH"
-                )
+            if sym is not None:
+                if isinstance(sym.node, ConstDeclNode):
+                    self.analyzer.report_error(
+                        f"Cannot reassign constant '{node.target.name}'",
+                        node.line,
+                        node.column,
+                        "ERR_CONST_REASSIGNMENT"
+                    )
+                if sym.dimension != Dimension.NONE and val_dim != Dimension.NONE and sym.dimension != val_dim:
+                    self.analyzer.report_error(
+                        f"Cannot assign dimension {val_dim.value} to variable '{node.target.name}' with dimension {sym.dimension.value}",
+                        node.line,
+                        node.column,
+                        "ERR_DIMENSIONAL_MISMATCH"
+                    )
+                self.definitely_initialized.add(id(sym))
+        elif isinstance(node.target, IndexNode):
+            self.visit(node.target.target)
+            for idx in node.target.indices:
+                self.visit(idx)
+        elif isinstance(node.target, MemberAccessNode):
+            self.visit(node.target.obj)
+            if isinstance(node.target.obj, IdentifierNode):
+                sym = self.current_scope.resolve(node.target.obj.name)
+                if sym is not None and sym.type_name in ("pump", "valve", "motor", "sensor", "actuator", "port"):
+                    if node.target.member == "rate" and sym.type_name != "pump":
+                        self.analyzer.report_error(
+                            f"Property '.rate' can only be assigned on a 'pump' handle, got '{sym.type_name}' ('{node.target.obj.name}')",
+                            node.line, node.column, "ERR_TYPE_MISMATCH"
+                        )
+                    elif node.target.member in ("state", "open") and sym.type_name != "valve":
+                        self.analyzer.report_error(
+                            f"Property '.{node.target.member}' can only be assigned on a 'valve' handle, got '{sym.type_name}' ('{node.target.obj.name}')",
+                            node.line, node.column, "ERR_TYPE_MISMATCH"
+                        )
+        else:
+            self.analyzer.report_error(
+                f"Invalid assignment target '{type(node.target).__name__}' (must be identifier, index, or member access)",
+                node.line, node.column, "ERR_INVALID_LVALUE"
+            )
+
+    def _block_terminates(self, node: Optional[ASTNode]) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, (ReturnStmtNode, BreakStmtNode, ContinueStmtNode)):
+            return True
+        if isinstance(node, BlockNode):
+            return any(self._block_terminates(s) for s in node.statements)
+        if isinstance(node, IfStmtNode):
+            if node.else_block is None:
+                return False
+            return self._block_terminates(node.then_block) and self._block_terminates(node.else_block)
+        return False
 
     def _collect_assigned_names(self, node: Optional[ASTNode], out: Set[str]) -> None:
         if node is None:
@@ -788,23 +1553,79 @@ class _Pass2Visitor(ASTVisitor):
     def visit_IfStmtNode(self, node: IfStmtNode) -> None:
         self.visit(node.condition)
         saved = dict(self.known_values)
+        before_init = set(self.definitely_initialized)
+
         self.visit(node.then_block)
+        then_init = set(self.definitely_initialized)
+        then_term = self._block_terminates(node.then_block)
+
         self.known_values = dict(saved)
+        self.definitely_initialized = set(before_init)
         if node.else_block is not None:
             self.visit(node.else_block)
+            else_init = set(self.definitely_initialized)
+            else_term = self._block_terminates(node.else_block)
+        else:
+            else_init = set(before_init)
+            else_term = False
+
         self.known_values = saved
         assigned: Set[str] = set()
         self._collect_assigned_names(node, assigned)
         for name in assigned:
             self.known_values[name] = None
 
+        if then_term and not else_term:
+            self.definitely_initialized = else_init
+        elif else_term and not then_term:
+            self.definitely_initialized = then_init
+        elif then_term and else_term:
+            self.definitely_initialized = before_init
+        else:
+            self.definitely_initialized = then_init & else_init
+
+    def _validate_max_iter(self, max_iter_node: Optional[ASTNode]) -> None:
+        if max_iter_node is None:
+            return
+        self.visit(max_iter_node)
+        dim = self.get_dimension(max_iter_node)
+        if dim != Dimension.NONE:
+            self.analyzer.report_error(
+                f"Loop max_iter must be a dimensionless integer, got dimension {dim.value}",
+                max_iter_node.line, max_iter_node.column, "ERR_INVALID_MAX_ITER"
+            )
+            return
+        if isinstance(max_iter_node, LiteralNode) and max_iter_node.type_name in ("float", "bool", "string"):
+            self.analyzer.report_error(
+                f"Loop max_iter must be a positive integer literal, got {max_iter_node.type_name}",
+                max_iter_node.line, max_iter_node.column, "ERR_INVALID_MAX_ITER"
+            )
+            return
+        if isinstance(max_iter_node, IdentifierNode):
+            sym = self.current_scope.resolve(max_iter_node.name)
+            if sym is not None and sym.type_name in ("float", "bool", "string"):
+                self.analyzer.report_error(
+                    f"Loop max_iter must be an integer, got '{sym.type_name}'",
+                    max_iter_node.line, max_iter_node.column, "ERR_INVALID_MAX_ITER"
+                )
+                return
+        val = self._extract_float_si_value(max_iter_node)
+        if val is not None and (not math.isfinite(val) or val <= 0 or abs(val - round(val)) > 1e-9):
+            self.analyzer.report_error(
+                f"Loop max_iter must be a positive integer (got {val})",
+                max_iter_node.line, max_iter_node.column, "ERR_INVALID_MAX_ITER"
+            )
+
     def visit_WhileStmtNode(self, node: WhileStmtNode) -> None:
         assigned: Set[str] = set()
         self._collect_assigned_names(node.body, assigned)
         for name in assigned:
             self.known_values[name] = None
+        before_init = set(self.definitely_initialized)
+        self._validate_max_iter(getattr(node, "max_iter", None))
         self.visit(node.condition)
         self.visit(node.body)
+        self.definitely_initialized = before_init
         for name in assigned:
             self.known_values[name] = None
 
@@ -813,21 +1634,26 @@ class _Pass2Visitor(ASTVisitor):
         self._collect_assigned_names(node.body, assigned)
         for name in assigned:
             self.known_values[name] = None
+        before_init = set(self.definitely_initialized)
         for_scope = Scope(parent=self.current_scope, name="for")
         for_scope.define(Symbol(node.var_name, "int", Dimension.NONE))
         prev = self.current_scope
         self.current_scope = for_scope
         self.visit(node.range_start)
         self.visit(node.range_end)
+        self._validate_max_iter(getattr(node, "max_iter", None))
         self.known_values[node.var_name] = None
         self.visit(node.body)
         self.current_scope = prev
+        self.definitely_initialized = before_init
         for name in assigned:
             self.known_values[name] = None
 
     def visit_StimStmtNode(self, node: StimStmtNode) -> None:
         self.visit(node.channel)
         self.visit(node.voltage)
+        if getattr(node, "voltage2", None) is not None:
+            self.visit(node.voltage2)
         self.visit(node.phase1)
         self.visit(node.phase2)
         if node.interphase is not None:
@@ -835,6 +1661,15 @@ class _Pass2Visitor(ASTVisitor):
 
         v_val = self._extract_float_si_value(node.voltage)
         dim_val = self.get_dimension(node.voltage)
+
+        v2_node = getattr(node, "voltage2", None)
+        v2_val = self._extract_float_si_value(v2_node) if v2_node is not None else None
+        v2_dim = self.get_dimension(v2_node) if v2_node is not None else Dimension.NONE
+        if v2_node is not None and dim_val != Dimension.NONE and v2_dim != Dimension.NONE and dim_val != v2_dim:
+            self.analyzer.report_error(
+                f"Asymmetric phase2 amplitude dimension {v2_dim.value} does not match phase1 dimension {dim_val.value}",
+                v2_node.line, v2_node.column, "ERR_DIMENSIONAL_MISMATCH"
+            )
 
         # 0. Check non-negative pulse durations
         tau1 = self._extract_float_si_value(node.phase1)
@@ -857,23 +1692,45 @@ class _Pass2Visitor(ASTVisitor):
                 node.interphase.line, node.interphase.column, "ERR_INVALID_STIM_DURATION"
             )
 
-        # 1. Compile-time overvoltage clamp check: |V| > 1.2 V
+        # 1. Compile-time overvoltage clamp check: water_window (hardware ceiling +/- 1.2 V)
+        ww_min = self.analyzer.water_window_min_v
+        ww_max = self.analyzer.water_window_max_v
         if v_val is None:
             self.analyzer.report_error(
-                "Stimulation amplitude cannot be statically verified within [+/- 1.2 V] safety bounds",
+                f"Stimulation amplitude cannot be statically verified within [{ww_min:+.3f} V, {ww_max:+.3f} V] safety bounds",
                 node.voltage.line,
                 node.voltage.column,
                 "W_UNVERIFIED_STIM_BOUNDS",
                 severity="warning"
             )
         elif dim_val in (Dimension.VOLTAGE, Dimension.NONE):
-            if abs(v_val) > 1.2 + 1e-9:
+            if v_val < ww_min - 1e-9 or v_val > ww_max + 1e-9 or (
+                v2_node is None and (-v_val < ww_min - 1e-9 or -v_val > ww_max + 1e-9)
+            ):
                 self.analyzer.report_error(
-                    f"Requested stimulation voltage {v_val:.3f} V exceeds hard safety clamp [+/- 1.2 V]",
+                    f"Requested stimulation voltage {v_val:.3f} V exceeds safety water window [{ww_min:+.3f} V, {ww_max:+.3f} V]",
                     node.voltage.line,
                     node.voltage.column,
                     "ERR_STATIC_VOLTAGE_CLAMP_EXCEEDED"
                 )
+
+        if v2_node is not None:
+            if v2_val is None:
+                self.analyzer.report_error(
+                    f"Stimulation phase2 amplitude cannot be statically verified within [{ww_min:+.3f} V, {ww_max:+.3f} V] safety bounds",
+                    v2_node.line,
+                    v2_node.column,
+                    "W_UNVERIFIED_STIM_BOUNDS",
+                    severity="warning"
+                )
+            elif v2_dim in (Dimension.VOLTAGE, Dimension.NONE):
+                if v2_val < ww_min - 1e-9 or v2_val > ww_max + 1e-9:
+                    self.analyzer.report_error(
+                        f"Requested stimulation phase2 voltage {v2_val:.3f} V exceeds safety water window [{ww_min:+.3f} V, {ww_max:+.3f} V]",
+                        v2_node.line,
+                        v2_node.column,
+                        "ERR_STATIC_VOLTAGE_CLAMP_EXCEEDED"
+                    )
 
         # 2. Dynamic EIS current density clamp check:
         # Faradaic current density limit J = 30 uA/cm^2, default Area = 5000 um^2 = 5e-5 cm^2
@@ -903,30 +1760,57 @@ class _Pass2Visitor(ASTVisitor):
                             "ERR_DYNAMIC_EIS_CLAMP_VIOLATION"
                         )
 
-        # 3. Charge limit check per phase (Phase 1, Phase 2) and biphasic net charge balance: Q <= 0.5 nC
+        if v2_node is not None and v2_val is not None:
+            if v2_dim == Dimension.CURRENT:
+                i2_actual_a = abs(v2_val)
+                if i2_actual_a > i_safe_a + 1e-15:
+                    self.analyzer.report_error(
+                        f"Stimulation phase2 current {i2_actual_a * 1e6:.4f} uA exceeds safe Faradaic current density limit of {self.analyzer.j_limit_ua_cm2:.1f} uA/cm^2 (I_safe = {i_safe_a * 1e6:.4f} uA)",
+                        v2_node.line,
+                        v2_node.column,
+                        "ERR_DYNAMIC_EIS_CLAMP_VIOLATION"
+                    )
+            elif v2_dim == Dimension.VOLTAGE and self.analyzer.dynamic_eis_clamp_enabled:
+                v_safe_mag = i_safe_a * self.analyzer.z_magnitude_ohms
+                if abs(v2_val) > v_safe_mag + 1e-9:
+                    self.analyzer.report_error(
+                        f"Stimulation phase2 voltage {abs(v2_val):.4f} V exceeds dynamic EIS impedance clamp {v_safe_mag:.4f} V (J_limit = {self.analyzer.j_limit_ua_cm2:.1f} uA/cm^2, Z = {self.analyzer.z_magnitude_ohms:.0f} Ohm)",
+                        v2_node.line,
+                        v2_node.column,
+                        "ERR_DYNAMIC_EIS_CLAMP_VIOLATION"
+                    )
+
+        # 3. Charge limit check per phase (Phase 1, Phase 2) and biphasic net charge balance: Q <= max_charge_per_phase_c (default 0.5 nC)
+        max_q_limit_c = self.analyzer.max_charge_per_phase_c
+        max_q_limit_nc = max_q_limit_c * 1e9
         p1_dim = self.get_dimension(node.phase1)
         p2_dim = self.get_dimension(node.phase2)
-        if v_val is not None and tau1 is not None and tau2 is not None:
+        if v_val is not None and tau1 is not None and tau2 is not None and (v2_node is None or v2_val is not None):
+            eff_v2 = abs(v2_val) if v2_val is not None else abs(v_val)
             if dim_val == Dimension.CURRENT:
                 q1_c = abs(v_val) * tau1
-                q2_c = abs(v_val) * tau2
-                if q1_c > 0.5e-9 + 1e-15:
+                q2_c = eff_v2 * tau2
+                if v2_val is not None:
+                    net_q_imbalance = abs(v_val * tau1 + v2_val * tau2)
+                else:
+                    net_q_imbalance = abs(q1_c - q2_c)
+                if q1_c > max_q_limit_c + 1e-15:
                     self.analyzer.report_error(
-                        f"Stimulation phase1 charge {q1_c * 1e9:.3f} nC exceeds maximum safe charge limit (0.500 nC)",
+                        f"Stimulation phase1 charge {q1_c * 1e9:.3f} nC exceeds maximum safe charge limit ({max_q_limit_nc:.3f} nC)",
                         node.line,
                         node.column,
                         "ERR_CHARGE_LIMIT_VIOLATION"
                     )
-                if q2_c > 0.5e-9 + 1e-15:
+                if q2_c > max_q_limit_c + 1e-15:
                     self.analyzer.report_error(
-                        f"Stimulation phase2 charge {q2_c * 1e9:.3f} nC exceeds maximum safe charge limit (0.500 nC)",
+                        f"Stimulation phase2 charge {q2_c * 1e9:.3f} nC exceeds maximum safe charge limit ({max_q_limit_nc:.3f} nC)",
                         node.line,
                         node.column,
                         "ERR_CHARGE_LIMIT_VIOLATION"
                     )
-                if abs(q1_c - q2_c) > 0.5e-9 + 1e-15:
+                if net_q_imbalance > max_q_limit_c + 1e-15:
                     self.analyzer.report_error(
-                        f"Biphasic net charge imbalance {abs(q1_c - q2_c) * 1e9:.3f} nC exceeds maximum safe limit (0.500 nC)",
+                        f"Biphasic net charge imbalance {net_q_imbalance * 1e9:.3f} nC exceeds maximum safe limit ({max_q_limit_nc:.3f} nC)",
                         node.line,
                         node.column,
                         "ERR_CHARGE_LIMIT_VIOLATION"
@@ -939,19 +1823,24 @@ class _Pass2Visitor(ASTVisitor):
                 and p2_dim == Dimension.TIME
             ):
                 i_est_a = abs(v_val) / self.analyzer.z_magnitude_ohms
+                i2_est_a = eff_v2 / self.analyzer.z_magnitude_ohms
                 q1_c = i_est_a * tau1
-                q2_c = i_est_a * tau2
-                if q1_c > 0.5e-9 + 1e-15 or q2_c > 0.5e-9 + 1e-15:
+                q2_c = i2_est_a * tau2
+                if v2_val is not None:
+                    net_q_imbalance = abs((v_val * tau1 + v2_val * tau2) / self.analyzer.z_magnitude_ohms)
+                else:
+                    net_q_imbalance = abs(q1_c - q2_c)
+                if q1_c > max_q_limit_c + 1e-15 or q2_c > max_q_limit_c + 1e-15:
                     max_q_nc = max(q1_c, q2_c) * 1e9
                     self.analyzer.report_error(
-                        f"Voltage-mode stimulation charge per phase {max_q_nc:.3f} nC exceeds maximum safe limit (0.500 nC at Z={self.analyzer.z_magnitude_ohms:.0f} Ohm)",
+                        f"Voltage-mode stimulation charge per phase {max_q_nc:.3f} nC exceeds maximum safe limit ({max_q_limit_nc:.3f} nC at Z={self.analyzer.z_magnitude_ohms:.0f} Ohm)",
                         node.line,
                         node.column,
                         "ERR_CHARGE_LIMIT_VIOLATION"
                     )
-                if abs(q1_c - q2_c) > 0.5e-9 + 1e-15:
+                if net_q_imbalance > max_q_limit_c + 1e-15:
                     self.analyzer.report_error(
-                        f"Voltage-mode biphasic net charge imbalance {abs(q1_c - q2_c) * 1e9:.3f} nC exceeds maximum safe limit (0.500 nC)",
+                        f"Voltage-mode biphasic net charge imbalance {net_q_imbalance * 1e9:.3f} nC exceeds maximum safe limit ({max_q_limit_nc:.3f} nC)",
                         node.line,
                         node.column,
                         "ERR_CHARGE_LIMIT_VIOLATION"
@@ -962,23 +1851,26 @@ class _Pass2Visitor(ASTVisitor):
             if tau1 > 0.0 and tau2 > 0.0 and abs(tau1 - tau2) > max(tau1, tau2) * 0.5 and dim_val == Dimension.CURRENT and v_val is not None:
                 pass  # already covered by |q1 - q2| above
 
-        # 4. Shannon k-limit check: log10(D * Q) <= 1.75 (Janus v2.2)
+        # 4. Shannon k-limit check: log10(D * Q) <= shannon_k_limit (default 1.75, Janus v2.2)
         # D = Q/A [μC/cm²], Q [μC] = I[A] * t[s] * 1e6
         area_cm2_shannon = self.analyzer.electrode_area_cm2
+        k_limit = self.analyzer.shannon_k_limit
         if area_cm2_shannon is not None and area_cm2_shannon > 0:
             if v_val is not None and tau1 is not None and dim_val == Dimension.CURRENT:
                 import math as _math
-                I_A = abs(v_val)
-                Q_uc = I_A * max(tau1, tau2 if tau2 is not None else tau1) * 1e6  # μC
+                q1_uc = abs(v_val) * tau1 * 1e6
+                eff_v2_a = abs(v2_val) if v2_val is not None else abs(v_val)
+                q2_uc = eff_v2_a * (tau2 if tau2 is not None else tau1) * 1e6
+                Q_uc = max(q1_uc, q2_uc)
                 if Q_uc > 0.0:
                     D = Q_uc / area_cm2_shannon  # μC/cm²
                     k = _math.log10(D * Q_uc)
-                    if k > 1.75 + 1e-9:
-                        self.analyzer.report_error(
-                            f"Shannon k-limit exceeded: log10(D*Q)={k:.3f} > 1.75 "
-                            f"(Q={Q_uc:.4f} μC, D={D:.2f} μC/cm², A={area_cm2_shannon:.2e} cm²)",
-                            node.line, node.column, "ERR_SHANNON_LIMIT_EXCEEDED"
-                        )
+                    if k > k_limit + 1e-9:
+self.analyzer.report_error(
+                        f"Shannon k-limit exceeded: log10(D*Q)={k:.3f} > {k_limit:.2f} "
+                        f"(Q={Q_uc:.4f} μC, D={D:.2f} μC/cm², A={area_cm2_shannon:.2e} cm²)",
+                        node.line, node.column, "ERR_SHANNON_LIMIT_EXCEEDED"
+                    )
         elif area_cm2_shannon is not None and area_cm2_shannon <= 0:
             self.analyzer.report_error(
                 "Electrode area must be positive for Shannon safety check",
@@ -989,6 +1881,12 @@ class _Pass2Visitor(ASTVisitor):
         """Pass 2: type-check blanking duration and validate range [0.1, 20.0] ms."""
         if node.channel is not None:
             self.visit(node.channel)
+        if node.duration is None:
+            self.analyzer.report_error(
+                "Blanking duration is required",
+                node.line, node.column, "ERR_INVALID_BLANKING_WINDOW"
+            )
+            return
         self.visit(node.duration)
         dur_si = self._extract_float_si_value(node.duration)
         if dur_si is not None:
@@ -1042,6 +1940,11 @@ class _Pass2Visitor(ASTVisitor):
                  (left_dim == Dimension.CONDUCTANCE and right_dim == Dimension.VOLTAGE):
                 # Ohm's Law: I = V * G
                 self.node_dimensions[id(node)] = Dimension.CURRENT
+            elif left_dim == Dimension.LENGTH and right_dim == Dimension.LENGTH:
+                self.node_dimensions[id(node)] = Dimension.AREA
+            elif (left_dim == Dimension.AREA and right_dim == Dimension.LENGTH) or \
+                 (left_dim == Dimension.LENGTH and right_dim == Dimension.AREA):
+                self.node_dimensions[id(node)] = Dimension.VOLUME
             elif left_dim == Dimension.NONE:
                 self.node_dimensions[id(node)] = right_dim
             elif right_dim == Dimension.NONE:
@@ -1053,6 +1956,12 @@ class _Pass2Visitor(ASTVisitor):
         elif node.op == "/":
             if left_dim == right_dim and left_dim != Dimension.NONE:
                 self.node_dimensions[id(node)] = Dimension.NONE
+            elif left_dim == Dimension.AREA and right_dim == Dimension.LENGTH:
+                self.node_dimensions[id(node)] = Dimension.LENGTH
+            elif left_dim == Dimension.VOLUME and right_dim == Dimension.LENGTH:
+                self.node_dimensions[id(node)] = Dimension.AREA
+            elif left_dim == Dimension.VOLUME and right_dim == Dimension.AREA:
+                self.node_dimensions[id(node)] = Dimension.LENGTH
             elif left_dim == Dimension.CHARGE and right_dim == Dimension.TIME:
                 self.node_dimensions[id(node)] = Dimension.CURRENT
             elif left_dim == Dimension.CHARGE and right_dim == Dimension.CURRENT:
@@ -1100,8 +2009,20 @@ class _Pass2Visitor(ASTVisitor):
         self.node_dimensions[id(node)] = operand_dim
 
     def visit_PhysicalLiteralNode(self, node: PhysicalLiteralNode) -> None:
-        self.node_dimensions[id(node)] = node.dimension
-        try:
+self.node_dimensions[id(node)] = Dimension.NONE
+if isinstance(node, LiteralNode) and node.type_name == "float":
+    try:
+        val = float(getattr(node, "si_value", getattr(node, "magnitude", 0.0)))
+        if abs(val) > 3.402823466e38:
+            self.analyzer.report_error(
+                f"Physical literal {getattr(node, 'magnitude', val)} exceeds 32-bit single-precision floating point limits (+/- 3.4028235e+38)",
+                node.line, node.column, "ERR_FLOAT_OVERFLOW"
+            )
+    except (ValueError, OverflowError):
+        self.analyzer.report_error(
+            f"Physical literal overflowed IEEE 754 limits",
+            node.line, node.column, "ERR_FLOAT_OVERFLOW"
+        )
             val = float(getattr(node, "si_value", getattr(node, "magnitude", 0.0)))
             if abs(val) > 3.402823466e38:
                 self.analyzer.report_error(
@@ -1115,6 +2036,20 @@ class _Pass2Visitor(ASTVisitor):
             )
 
     def visit_LiteralNode(self, node: LiteralNode) -> None:
+    self.node_dimensions[id(node)] = Dimension.NONE
+    if isinstance(node, LiteralNode) and node.type_name == "float":
+        try:
+            val = float(node.value)
+            if abs(val) > 3.402823466e38:
+                self.analyzer.report_error(
+                    f"Float literal {node.value} exceeds 32-bit single-precision floating point limits (+/- 3.4028235e+38)",
+                    node.line, node.column, "ERR_FLOAT_OVERFLOW"
+                )
+        except (ValueError, OverflowError):
+            self.analyzer.report_error(
+                f"Float literal {node.value} overflowed IEEE 754 limits",
+                node.line, node.column, "ERR_FLOAT_OVERFLOW"
+            )
         self.node_dimensions[id(node)] = Dimension.NONE
         if node.type_name == "float":
             try:
@@ -1134,8 +2069,97 @@ class _Pass2Visitor(ASTVisitor):
         sym = self.current_scope.resolve(node.name)
         if sym is not None:
             self.node_dimensions[id(node)] = sym.dimension
+            if id(sym) in self.tracked_uninit_vars and id(sym) not in self.definitely_initialized:
+                self.analyzer.report_error(
+                    f"Variable '{node.name}' may be used before initialization",
+                    node.line, node.column, "ERR_UNINITIALIZED_VARIABLE"
+                )
         else:
             self.node_dimensions[id(node)] = Dimension.NONE
+
+    def visit_ValveStmtNode(self, node: ValveStmtNode) -> None:
+        if node.valve_id is not None:
+            self.visit(node.valve_id)
+            if isinstance(node.valve_id, IdentifierNode):
+                sym = self.current_scope.resolve(node.valve_id.name)
+                if sym is not None and sym.type_name in ("pump", "valve", "motor", "sensor", "actuator", "port"):
+                    if sym.type_name != "valve":
+                        self.analyzer.report_error(
+                            f"valve_{node.action} expects a 'valve' handle, got '{sym.type_name}' ('{node.valve_id.name}')",
+                            node.line, node.column, "ERR_TYPE_MISMATCH"
+                        )
+        if node.state is not None:
+            self.visit(node.state)
+
+    def visit_DomainCallNode(self, node: DomainCallNode) -> None:
+        for arg in node.args:
+            self.visit(arg)
+        if node.args and isinstance(node.args[0], IdentifierNode):
+            sym = self.current_scope.resolve(node.args[0].name)
+            if sym is not None and sym.type_name in ("pump", "valve", "motor", "sensor", "actuator", "port"):
+                expected = None
+                if node.func_name in ("pump_set_rate", "pump_dispense"):
+                    expected = ("pump",)
+                elif node.func_name == "motor_step":
+                    expected = ("motor",)
+                elif node.func_name == "read_pressure":
+                    expected = ("sensor", "port")
+                if expected is not None and sym.type_name not in expected:
+                    self.analyzer.report_error(
+                        f"{node.func_name} expects {expected[0]} handle, got '{sym.type_name}' ('{node.args[0].name}')",
+                        node.line, node.column, "ERR_TYPE_MISMATCH"
+                    )
+        domain_ret_dims = {
+            "read_voltage": Dimension.VOLTAGE,
+            "pop_firing_rate": Dimension.FREQUENCY,
+            "read_population_rate": Dimension.FREQUENCY,
+            "read_pressure": Dimension.PRESSURE,
+            "read_temperature": Dimension.TEMPERATURE,
+        }
+        self.node_dimensions[id(node)] = domain_ret_dims.get(node.func_name, Dimension.NONE)
+
+    def visit_MemberAccessNode(self, node: MemberAccessNode) -> None:
+        self.visit(node.obj)
+        if node.member == "rate":
+            self.node_dimensions[id(node)] = Dimension.FLOW_RATE
+        elif node.member == "pressure":
+            self.node_dimensions[id(node)] = Dimension.PRESSURE
+        elif node.member == "temperature":
+            self.node_dimensions[id(node)] = Dimension.TEMPERATURE
+        else:
+            self.node_dimensions[id(node)] = Dimension.NONE
+
+    def visit_RegionSliceNode(self, node: RegionSliceNode) -> None:
+        self.visit(node.target)
+        for sl in node.slices:
+            self.visit(sl)
+        self.node_dimensions[id(node)] = Dimension.NONE
+
+    def visit_ArrayLiteralNode(self, node: ArrayLiteralNode) -> None:
+        for elem in node.elements:
+            self.visit(elem)
+        self.node_dimensions[id(node)] = Dimension.NONE
+
+    def visit_ArrayRepeatNode(self, node: ArrayRepeatNode) -> None:
+        self.visit(node.value)
+        self.visit(node.count)
+        cnt = self._extract_const_int_strict(node.count)
+        if cnt is None or cnt <= 0:
+            self.analyzer.report_error(
+                "Array repeat count must be a positive compile-time integer constant",
+                node.count.line, node.count.column, "ERR_INVALID_ARRAY_SIZE"
+            )
+        self.node_dimensions[id(node)] = Dimension.NONE
+
+    def visit_BreakStmtNode(self, node: BreakStmtNode) -> None:
+        pass
+
+    def visit_ContinueStmtNode(self, node: ContinueStmtNode) -> None:
+        pass
+
+    def visit_ReturnStmtNode(self, node: ReturnStmtNode) -> None:
+        if node.value is not None:
+            self.visit(node.value)
 
     def visit_CallNode(self, node: CallNode) -> None:
         self.visit(node.callee)
@@ -1211,6 +2235,12 @@ class _Pass2Visitor(ASTVisitor):
             "Charge": Dimension.CHARGE,
             "Resistance": Dimension.RESISTANCE,
             "Conductance": Dimension.CONDUCTANCE,
+            "Area": Dimension.AREA,
+            "Volume": Dimension.VOLUME,
+            "FlowRate": Dimension.FLOW_RATE,
+            "Pressure": Dimension.PRESSURE,
+            "Temperature": Dimension.TEMPERATURE,
+            "Concentration": Dimension.CONCENTRATION,
         }
         return mapping.get(tname, Dimension.NONE)
 
@@ -1302,6 +2332,38 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
             self._collect_calls(node.condition, out)
             self._collect_calls(node.then_block, out)
             self._collect_calls(node.else_block, out)
+        elif isinstance(node, ValveStmtNode):
+            self._collect_calls(node.valve_id, out)
+            self._collect_calls(node.state, out)
+        elif isinstance(node, MemberAccessNode):
+            self._collect_calls(node.obj, out)
+        elif isinstance(node, IndexNode):
+            self._collect_calls(node.target, out)
+            for idx in node.indices:
+                self._collect_calls(idx, out)
+        elif isinstance(node, RegionSliceNode):
+            self._collect_calls(node.target, out)
+            for sl in node.slices:
+                self._collect_calls(sl, out)
+        elif isinstance(node, ArrayLiteralNode):
+            for el in node.elements:
+                self._collect_calls(el, out)
+        elif isinstance(node, ArrayRepeatNode):
+            self._collect_calls(node.value, out)
+            self._collect_calls(node.count, out)
+        elif isinstance(node, StimStmtNode):
+            self._collect_calls(node.channel, out)
+            self._collect_calls(node.voltage, out)
+            self._collect_calls(getattr(node, "voltage2", None), out)
+            self._collect_calls(node.phase1, out)
+            self._collect_calls(node.phase2, out)
+            self._collect_calls(node.interphase, out)
+        elif isinstance(node, SetBlankingStmtNode):
+            self._collect_calls(node.channel, out)
+            self._collect_calls(node.duration, out)
+        elif isinstance(node, ModulateStmtNode):
+            for a in node.args:
+                self._collect_calls(a, out)
 
     def _compute_fn_summaries(self) -> None:
         self.fn_all_paths_yield = {name: False for name in self.fn_decls}
@@ -1491,14 +2553,22 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
     def _estimate_loop_bound(self, node: Optional[ASTNode]) -> Optional[int]:
         if node is None:
             return None
+        max_iter_bound: Optional[int] = None
+        if getattr(node, "max_iter", None) is not None:
+            m = self._extract_int_constant(node.max_iter)
+            if m is not None:
+                max_iter_bound = max(0, m)
+
         if isinstance(node, ForStmtNode):
             start = self._extract_int_constant(node.range_start)
             end = self._extract_int_constant(node.range_end)
             if start is not None and end is not None:
-                return max(0, end - start)
-            return None
+                for_bound = max(0, end - start)
+                return min(for_bound, max_iter_bound) if max_iter_bound is not None else for_bound
+            return max_iter_bound
         elif isinstance(node, WhileStmtNode):
             cond = node.condition
+            while_bound: Optional[int] = None
             if isinstance(cond, BinaryOpNode):
                 if cond.op in ("<", "<=") and isinstance(cond.left, IdentifierNode):
                     var_name = cond.left.name
@@ -1508,12 +2578,9 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
                         init_val = self.analyzer.const_int_values.get(var_name)
                     if limit is not None and init_val is not None:
                         step = self._min_loop_step(node.body, var_name, direction=+1)
-                        if step is None or step <= 0:
-                            return None
-                        diff = (limit - init_val) if cond.op == "<" else (limit - init_val + 1)
-                        if diff <= 0:
-                            return 0
-                        return (diff + step - 1) // step
+                        if step is not None and step > 0:
+                            diff = (limit - init_val) if cond.op == "<" else (limit - init_val + 1)
+                            while_bound = 0 if diff <= 0 else (diff + step - 1) // step
                 elif cond.op in (">", ">="):
                     if isinstance(cond.right, IdentifierNode):
                         # e.g. limit > var  <=>  var < limit
@@ -1524,12 +2591,9 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
                             init_val = self.analyzer.const_int_values.get(var_name)
                         if limit is not None and init_val is not None:
                             step = self._min_loop_step(node.body, var_name, direction=+1)
-                            if step is None or step <= 0:
-                                return None
-                            diff = (limit - init_val) if cond.op == ">" else (limit - init_val + 1)
-                            if diff <= 0:
-                                return 0
-                            return (diff + step - 1) // step
+                            if step is not None and step > 0:
+                                diff = (limit - init_val) if cond.op == ">" else (limit - init_val + 1)
+                                while_bound = 0 if diff <= 0 else (diff + step - 1) // step
                     elif isinstance(cond.left, IdentifierNode):
                         # e.g. var > limit (counting down)
                         var_name = cond.left.name
@@ -1539,14 +2603,13 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
                             init_val = self.analyzer.const_int_values.get(var_name)
                         if limit is not None and init_val is not None:
                             step = self._min_loop_step(node.body, var_name, direction=-1)
-                            if step is None or step <= 0:
-                                return None
-                            diff = (init_val - limit) if cond.op == ">" else (init_val - limit + 1)
-                            if diff <= 0:
-                                return 0
-                            return (diff + step - 1) // step
-            return None
-        return None
+                            if step is not None and step > 0:
+                                diff = (init_val - limit) if cond.op == ">" else (init_val - limit + 1)
+                                while_bound = 0 if diff <= 0 else (diff + step - 1) // step
+            if while_bound is not None and max_iter_bound is not None:
+                return min(while_bound, max_iter_bound)
+            return while_bound if while_bound is not None else max_iter_bound
+        return max_iter_bound
 
     def _extract_int_constant(self, node: ASTNode) -> Optional[int]:
         if isinstance(node, LiteralNode) and node.type_name == "int":
@@ -1579,49 +2642,72 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
                 return self.analyzer.const_int_values[node.name]
         return None
 
-    def _all_paths_yield_sync_tick(self, node: ASTNode) -> bool:
+    def _yield_and_escape_status(self, node: Optional[ASTNode]) -> Tuple[bool, bool]:
+        """Returns (all_paths_yielded, has_unyielded_continue_or_return)."""
+        if node is None:
+            return False, False
         if isinstance(node, SyncTickStmtNode):
-            return True
+            return True, False
+        if isinstance(node, (ContinueStmtNode, ReturnStmtNode)):
+            return False, True
+        if isinstance(node, BreakStmtNode):
+            return True, False
         if isinstance(node, ExprStmtNode) and isinstance(node.expr, CallNode):
-            return self._all_paths_yield_sync_tick(node.expr)
+            return self._yield_and_escape_status(node.expr)
         if isinstance(node, CallNode) and isinstance(node.callee, IdentifierNode):
-            return self.fn_all_paths_yield.get(node.callee.name, False)
+            return self.fn_all_paths_yield.get(node.callee.name, False), False
         if isinstance(node, BlockNode):
             for stmt in node.statements:
-                if self._all_paths_yield_sync_tick(stmt):
-                    return True
-            return False
+                y, esc = self._yield_and_escape_status(stmt)
+                if esc:
+                    return False, True
+                if y:
+                    return True, False
+            return False, False
         if isinstance(node, IfStmtNode):
+            ty, t_esc = self._yield_and_escape_status(node.then_block)
             if node.else_block is None:
-                return False
-            then_yields = self._all_paths_yield_sync_tick(node.then_block)
-            else_yields = self._all_paths_yield_sync_tick(node.else_block)
-            return then_yields and else_yields
+                return False, t_esc
+            ey, e_esc = self._yield_and_escape_status(node.else_block)
+            return (ty and ey), (t_esc or e_esc)
         if isinstance(node, (WhileStmtNode, ForStmtNode)):
-            return False
-        return False
+            return False, False
+        return False, False
 
-    def _check_unyielded_stim_path(self, node: ASTNode, unyielded_stim: Optional[ASTNode]) -> Optional[ASTNode]:
+    def _all_paths_yield_sync_tick(self, node: ASTNode) -> bool:
+        y, esc = self._yield_and_escape_status(node)
+        return y and not esc
+
+    def _analyze_stim_paths(
+        self, node: Optional[ASTNode], unyielded_stim: Optional[ASTNode]
+    ) -> Tuple[Optional[ASTNode], Optional[ASTNode]]:
         """
-        Recursively checks if there exists a control-flow path from 'node' to the exit of the block
-        carrying an active unyielded stimulation statement without a post-dominating sync_tick.
-        Returns the first violating ASTNode if an unyielded path exists, or None if all paths safely yield.
+        Returns (fallthrough_stim, escaped_via_continue_or_return_stim).
         """
+        if node is None:
+            return unyielded_stim, None
+
         if isinstance(node, StimStmtNode):
-            return node
+            return node, None
 
-        elif isinstance(node, SyncTickStmtNode):
-            return None
+        if isinstance(node, SyncTickStmtNode):
+            return None, None
 
-        elif isinstance(node, ExprStmtNode):
+        if isinstance(node, ContinueStmtNode):
+            return None, unyielded_stim
+
+        if isinstance(node, BreakStmtNode):
+            return None, None
+
+        if isinstance(node, ExprStmtNode):
             calls: List[CallNode] = []
             self._collect_calls(node.expr, calls)
             curr = unyielded_stim
             for c in calls:
                 curr = self._check_unyielded_stim_path(c, curr)
-            return curr
+            return curr, None
 
-        elif isinstance(node, CallNode):
+        if isinstance(node, CallNode):
             curr = unyielded_stim
             for arg in node.args:
                 arg_calls: List[CallNode] = []
@@ -1631,54 +2717,79 @@ class _Pass3LoopYieldVisitor(ASTVisitor):
             if isinstance(node.callee, IdentifierNode):
                 fname = node.callee.name
                 if self.fn_exits_unyielded_stim.get(fname) is not None:
-                    return node
+                    return node, None
                 if self.fn_all_paths_yield.get(fname, False):
-                    return None
-            return curr
+                    return None, None
+            return curr, None
 
-        elif isinstance(node, (LetStmtNode, AssignStmtNode, ReturnStmtNode)):
+        if isinstance(node, ReturnStmtNode):
+            calls = []
+            self._collect_calls(node.value, calls)
+            curr = unyielded_stim
+            for c in calls:
+                curr = self._check_unyielded_stim_path(c, curr)
+            return None, curr
+
+        if isinstance(node, (LetStmtNode, AssignStmtNode)):
             expr = node.initializer if isinstance(node, LetStmtNode) else node.value
             calls = []
             self._collect_calls(expr, calls)
             curr = unyielded_stim
             for c in calls:
                 curr = self._check_unyielded_stim_path(c, curr)
-            return curr
+            return curr, None
 
-        elif isinstance(node, BlockNode):
+        if isinstance(node, BlockNode):
             curr_stim = unyielded_stim
+            esc_stim: Optional[ASTNode] = None
             for stmt in node.statements:
                 if isinstance(stmt, SyncTickStmtNode):
                     curr_stim = None
                 elif isinstance(stmt, StimStmtNode):
                     curr_stim = stmt
-                elif isinstance(stmt, IfStmtNode):
-                    then_stim = self._check_unyielded_stim_path(stmt.then_block, curr_stim)
-                    if stmt.else_block is not None:
-                        else_stim = self._check_unyielded_stim_path(stmt.else_block, curr_stim)
-                    else:
-                        else_stim = curr_stim  # Fall-through branch inherits incoming stim!
-
-                    # Out of the if/else construct, if either branch carries unyielded stim:
-                    curr_stim = then_stim if then_stim is not None else else_stim
-                elif isinstance(stmt, BlockNode):
-                    curr_stim = self._check_unyielded_stim_path(stmt, curr_stim)
+                elif isinstance(stmt, ContinueStmtNode):
+                    if esc_stim is None and curr_stim is not None:
+                        esc_stim = curr_stim
+                    curr_stim = None
+                    break
+                elif isinstance(stmt, BreakStmtNode):
+                    curr_stim = None
+                    break
+                elif isinstance(stmt, ReturnStmtNode):
+                    _, r_esc = self._analyze_stim_paths(stmt, curr_stim)
+                    if esc_stim is None and r_esc is not None:
+                        esc_stim = r_esc
+                    curr_stim = None
+                    break
                 elif isinstance(stmt, (WhileStmtNode, ForStmtNode)):
                     # Inner loops cannot guarantee yield for an outer loop's path
                     pass
                 else:
-                    curr_stim = self._check_unyielded_stim_path(stmt, curr_stim)
-            return curr_stim
+                    curr_stim, s_esc = self._analyze_stim_paths(stmt, curr_stim)
+                    if esc_stim is None and s_esc is not None:
+                        esc_stim = s_esc
+            return curr_stim, esc_stim
 
-        elif isinstance(node, IfStmtNode):
-            then_stim = self._check_unyielded_stim_path(node.then_block, unyielded_stim)
+        if isinstance(node, IfStmtNode):
+            t_curr, t_esc = self._analyze_stim_paths(node.then_block, unyielded_stim)
             if node.else_block is not None:
-                else_stim = self._check_unyielded_stim_path(node.else_block, unyielded_stim)
+                e_curr, e_esc = self._analyze_stim_paths(node.else_block, unyielded_stim)
             else:
-                else_stim = unyielded_stim
-            return then_stim if then_stim is not None else else_stim
+                e_curr, e_esc = unyielded_stim, None
+            fallthrough = t_curr if t_curr is not None else e_curr
+            escaped = t_esc if t_esc is not None else e_esc
+            return fallthrough, escaped
 
-        return unyielded_stim
+        return unyielded_stim, None
+
+    def _check_unyielded_stim_path(self, node: ASTNode, unyielded_stim: Optional[ASTNode]) -> Optional[ASTNode]:
+        """
+        Recursively checks if there exists a control-flow path from 'node' to the exit of the block
+        carrying an active unyielded stimulation statement without a post-dominating sync_tick.
+        Returns the first violating ASTNode if an unyielded path exists, or None if all paths safely yield.
+        """
+        fallthrough, escaped = self._analyze_stim_paths(node, unyielded_stim)
+        return fallthrough if fallthrough is not None else escaped
 
     def _contains_sync_tick(self, node: ASTNode) -> bool:
         if isinstance(node, SyncTickStmtNode):
@@ -1717,7 +2828,7 @@ def check_source(source: str, filename: str = "<stdin>", max_unsynced_ticks: int
 
     # Step 2: Parsing
     try:
-        parser = Parser(tokens, source_text=source)
+        parser = Parser(tokens, source_text=source, filename=filename)
         ast = parser.parse()
     except Exception as ex:
         line = getattr(ex, "line", 1)

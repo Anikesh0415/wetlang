@@ -23,6 +23,8 @@ class Dimension(Enum):
     RESISTANCE = "RESISTANCE"
     CONDUCTANCE = "CONDUCTANCE"
     AREA = "AREA"
+    TEMPERATURE = "TEMPERATURE"
+    CONCENTRATION = "CONCENTRATION"
 
 
 class TokenType(Enum):
@@ -52,6 +54,9 @@ class TokenType(Enum):
     MOTOR = auto()
     SENSOR = auto()
     ACTUATOR = auto()
+    REGION = auto()
+    CHANNEL_GROUP = auto()
+    ROUTE = auto()
 
     # Channel Mode Enum Literals
     BIPHASIC_STIM = auto()
@@ -63,6 +68,7 @@ class TokenType(Enum):
     FN = auto()
     LET = auto()
     MUT = auto()
+    CONST = auto()
     INT = auto()
     FLOAT = auto()
     BOOL = auto()
@@ -77,6 +83,12 @@ class TokenType(Enum):
     TYPE_CHARGE = auto()
     TYPE_RESISTANCE = auto()
     TYPE_CONDUCTANCE = auto()
+    TYPE_AREA = auto()
+    TYPE_VOLUME = auto()
+    TYPE_FLOW_RATE = auto()
+    TYPE_PRESSURE = auto()
+    TYPE_TEMPERATURE = auto()
+    TYPE_CONCENTRATION = auto()
 
     # Keywords - Closed-Loop Control
     STREAM = auto()
@@ -90,6 +102,10 @@ class TokenType(Enum):
     FOR = auto()
     IN = auto()
     RETURN = auto()
+    BREAK = auto()
+    CONTINUE = auto()
+    MAX_ITER = auto()
+    SAFETY = auto()
 
     # Keywords - Domain Biophysical Primitives
     STIM_BIPHASIC = auto()
@@ -161,6 +177,9 @@ UNIT_SUFFIXES: Dict[str, Tuple[Dimension, float]] = {
     "s": (Dimension.TIME, 1.0),
     "ms": (Dimension.TIME, 1e-3),
     "us": (Dimension.TIME, 1e-6),
+    "ns": (Dimension.TIME, 1e-9),
+    "min": (Dimension.TIME, 60.0),
+    "hr": (Dimension.TIME, 3600.0),
 
     # Voltage (base: volts)
     "V": (Dimension.VOLTAGE, 1.0),
@@ -169,27 +188,34 @@ UNIT_SUFFIXES: Dict[str, Tuple[Dimension, float]] = {
 
     # Current (base: amperes)
     "A": (Dimension.CURRENT, 1.0),
+    "mA": (Dimension.CURRENT, 1e-3),
     "uA": (Dimension.CURRENT, 1e-6),
     "nA": (Dimension.CURRENT, 1e-9),
     "pA": (Dimension.CURRENT, 1e-12),
 
     # Charge (base: coulombs)
     "C": (Dimension.CHARGE, 1.0),
+    "uC": (Dimension.CHARGE, 1e-6),
     "nC": (Dimension.CHARGE, 1e-9),
     "pC": (Dimension.CHARGE, 1e-12),
 
     # Frequency (base: hertz)
     "Hz": (Dimension.FREQUENCY, 1.0),
+    "kHz": (Dimension.FREQUENCY, 1e3),
+    "MHz": (Dimension.FREQUENCY, 1e6),
 
     # Length (base: meters)
+    "m": (Dimension.LENGTH, 1.0),
+    "cm": (Dimension.LENGTH, 1e-2),
     "mm": (Dimension.LENGTH, 1e-3),
     "um": (Dimension.LENGTH, 1e-6),
 
-    # Electrode Area (base: cm^2)
-    # 1 cm^2 = 10^8 um^2 = 10^2 mm^2
-    "um2": (Dimension.AREA, 1e-8),   # 1 um^2 = 1e-8 cm^2
-    "mm2": (Dimension.AREA, 1e-2),   # 1 mm^2 = 1e-2 cm^2
-    "cm2": (Dimension.AREA, 1.0),    # 1 cm^2 = 1 cm^2 (base)
+    # Electrode Area (base: m^2)
+    # 1 m^2 = 10^4 cm^2 = 10^6 mm^2 = 10^12 um^2
+    "um2": (Dimension.AREA, 1e-12),  # 1 um^2 = 1e-12 m^2
+    "mm2": (Dimension.AREA, 1e-6),   # 1 mm^2 = 1e-6 m^2
+    "cm2": (Dimension.AREA, 1e-4),   # 1 cm^2 = 1e-4 m^2
+    "m2": (Dimension.AREA, 1.0),     # 1 m^2 = 1 m^2 (SI base)
 
     # Volume & Microfluidics
     "uL": (Dimension.VOLUME, 1e-9),
@@ -197,11 +223,17 @@ UNIT_SUFFIXES: Dict[str, Tuple[Dimension, float]] = {
     "uL/min": (Dimension.FLOW_RATE, 1e-9 / 60.0),
     "mL/min": (Dimension.FLOW_RATE, 1e-6 / 60.0),
     "rpm": (Dimension.FREQUENCY, 1.0 / 60.0),
-    "degC": (Dimension.NONE, 1.0),
+    "degC": (Dimension.TEMPERATURE, 1.0),
+
+    # Concentration (base: Molar, M = mol/L)
+    "mM": (Dimension.CONCENTRATION, 1e-3),
+    "uM": (Dimension.CONCENTRATION, 1e-6),
+    "nM": (Dimension.CONCENTRATION, 1e-9),
 
     # Pressure (base: Pascals)
     "Pa": (Dimension.PRESSURE, 1.0),
     "kPa": (Dimension.PRESSURE, 1000.0),
+    "mbar": (Dimension.PRESSURE, 100.0),
     "mmHg": (Dimension.PRESSURE, 133.322),
 
     # Resistance (base: Ohms)
@@ -283,6 +315,25 @@ KEYWORDS: Dict[str, TokenType] = {
     "electrode_area": TokenType.ELECTRODE_AREA,
 }
 
+EXTENDED_KEYWORDS: Dict[str, TokenType] = {
+    "region": TokenType.REGION,
+    "channel_group": TokenType.CHANNEL_GROUP,
+    "route": TokenType.ROUTE,
+    "const": TokenType.CONST,
+    "Area": TokenType.TYPE_AREA,
+    "Volume": TokenType.TYPE_VOLUME,
+    "FlowRate": TokenType.TYPE_FLOW_RATE,
+    "Pressure": TokenType.TYPE_PRESSURE,
+    "Temperature": TokenType.TYPE_TEMPERATURE,
+    "Concentration": TokenType.TYPE_CONCENTRATION,
+    "break": TokenType.BREAK,
+    "continue": TokenType.CONTINUE,
+    "max_iter": TokenType.MAX_ITER,
+    "safety": TokenType.SAFETY,
+}
+
+ALL_KEYWORDS: Dict[str, TokenType] = {**KEYWORDS, **EXTENDED_KEYWORDS}
+
 
 @dataclass
 class Token:
@@ -294,6 +345,7 @@ class Token:
     dimension: Dimension = Dimension.NONE
     si_value: Optional[float] = None
     raw_text: str = ""
+    unit_suffix: str = ""
 
     def __repr__(self) -> str:
         if self.dimension != Dimension.NONE:
