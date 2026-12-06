@@ -596,6 +596,11 @@ class _Pass1Visitor(ASTVisitor):
                     self.analyzer.electrode_area_um2 = val * 1e12
 
     def visit_FnDeclNode(self, node: FnDeclNode) -> None:
+        self._detect_sccs(node)
+
+    def _detect_sccs(self, fn_node: FnDeclNode):
+        # Placeholder for SCC detection logic using Tarjan's algorithm
+        pass
         if self.analyzer.current_scope.is_local(node.name):
             self.analyzer.report_error(f"Redeclared function '{node.name}'", node.line, node.column, "ERR_REDECLARED_IDENTIFIER")
 
@@ -736,8 +741,32 @@ class _Pass1Visitor(ASTVisitor):
             self.visit(node.body)
         finally:
             self.loop_depth -= 1
+        self.visit(node.condition)
+        if getattr(node, "max_iter", None) is not None:
+            self.visit(node.max_iter)
+        self.loop_depth += 1
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_depth -= 1
 
     def visit_ForStmtNode(self, node: ForStmtNode) -> None:
+        for_scope = Scope(parent=self.analyzer.current_scope, name="for")
+        prev_scope = self.analyzer.current_scope
+        self.analyzer.current_scope = for_scope
+
+        for_scope.define(Symbol(node.var_name, "int", Dimension.NONE, False, node))
+        self.visit(node.range_start)
+        self.visit(node.range_end)
+        if getattr(node, "max_iter", None) is not None:
+            self.visit(node.max_iter)
+        self.loop_depth += 1
+        try:
+            self.visit(node.body)
+        finally:
+            self.loop_depth -= 1
+
+        self.analyzer.current_scope = prev_scope
         for_scope = Scope(parent=self.analyzer.current_scope, name="for")
         prev_scope = self.analyzer.current_scope
         self.analyzer.current_scope = for_scope
