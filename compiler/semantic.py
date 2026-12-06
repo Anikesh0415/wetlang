@@ -237,7 +237,7 @@ class SemanticAnalyzer:
 
     def _pass1_symbols_and_bounds(self) -> None:
         visitor = _Pass1Visitor(self)
-        visitor.visit(self.program)
+        self._pass3_loop_yield_verifier()
 
     # =========================================================================
     # PASS 2: Types, Dimensional Checking & Voltage Clamp
@@ -252,7 +252,8 @@ class SemanticAnalyzer:
     # PASS 3: Static Loop-Yield Verifier (CFG Post-Dominance)
     # =========================================================================
 
-    def _pass3_loop_yield_verifier(self) -> None:
+    visitor = _Pass3LoopYieldVisitor(self)
+visitor.visit(self.program)
         visitor = _Pass3LoopYieldVisitor(self)
         visitor.visit(self.program)
 
